@@ -292,3 +292,173 @@ register_instruction_template(
         ],
     },
 )
+
+register_instruction_template(
+    "pick_attribute_or",
+    {
+        "actor_descriptions": {
+            "pick": "{actor1.attribute_value} or {actor2.attribute_value} {actor1.category}"
+        },
+        "fixed": "Pick {actor1.attribute_value} or {actor2.attribute_value} {actor1.category}",
+        "variants": [
+            "Pick up a {actor1.attribute_value} or {actor2.attribute_value} {actor1.category}.",
+            "Grab a {actor1.attribute_value} or {actor2.attribute_value} {actor1.category}.",
+            "Lift a {actor1.attribute_value} or {actor2.attribute_value} {actor1.category}.",
+            "Pick the {actor1.attribute_value} or {actor2.attribute_value} {actor1.category} up.",
+            "Grasp a {actor1.attribute_value} or {actor2.attribute_value} {actor1.category}.",
+            "Take a {actor1.attribute_value} or {actor2.attribute_value} {actor1.category}.",
+        ],
+    },
+)
+
+register_instruction_template(
+    "pick_attribute_not",
+    {
+        "actor_descriptions": {
+            "pick": "not {actor1.attribute_value} {actor1.category}"
+        },
+        "fixed": "Pick a {actor1.category} that is not {actor1.attribute_value}",
+        "variants": [
+            "Pick up a {actor1.category} that is not {actor1.attribute_value}.",
+            "Grab a {actor1.category} that is not {actor1.attribute_value}.",
+            "Lift a {actor1.category} that is not {actor1.attribute_value}.",
+            "Pick a non-{actor1.attribute_value} {actor1.category} up.",
+            "Grasp a {actor1.category} that is not {actor1.attribute_value}.",
+            "Take a {actor1.category} that is not {actor1.attribute_value}.",
+        ],
+    },
+)
+
+register_instruction_template(
+    "pick_category_or",
+    {
+        "actor_descriptions": {
+            "pick": "{actor1.category} or {actor2.category}"
+        },
+        "fixed": "Pick {actor1.category} or {actor2.category}",
+        "variants": [
+            "Pick up a {actor1.category} or a {actor2.category}.",
+            "Grab a {actor1.category} or a {actor2.category}.",
+            "Lift a {actor1.category} or a {actor2.category}.",
+            "Pick the {actor1.category} or the {actor2.category} up.",
+            "Grasp a {actor1.category} or a {actor2.category}.",
+            "Take a {actor1.category} or a {actor2.category}.",
+        ],
+    },
+)
+
+register_instruction_template(
+    "pick_category_not",
+    {
+        "actor_descriptions": {
+            "pick": "{scope_name} that is not {actor1.category}"
+        },
+        "fixed": "Pick a {scope_name} that is not {actor1.category}",
+        "variants": [
+            "Pick up a {scope_name} that is not a {actor1.category}.",
+            "Grab a {scope_name} that is not a {actor1.category}.",
+            "Lift a {scope_name} that is not a {actor1.category}.",
+            "Pick any {scope_name} except the {actor1.category} up.",
+            "Grasp a {scope_name} that is not a {actor1.category}.",
+            "Take a {scope_name} that is not a {actor1.category}.",
+        ],
+    },
+)
+
+register_instruction_template(
+    "spatial_pick_or",
+    {
+        "actor_descriptions": {
+            "pick": "{obj.category} {spatial_relation_1} or {spatial_relation_2} the {ref_obj.category}"
+        },
+        "fixed": "Pick the {obj.category} {spatial_relation_1} or {spatial_relation_2} the {ref_obj.category}",
+        "variants": [
+            "Pick up the {obj.category} {spatial_relation_1} or {spatial_relation_2} the {ref_obj.category}.",
+            "Grab the {obj.category} {spatial_relation_1} or {spatial_relation_2} the {ref_obj.category}.",
+            "Lift the {obj.category} {spatial_relation_1} or {spatial_relation_2} the {ref_obj.category}.",
+            "Grasp the {obj.category} {spatial_relation_1} or {spatial_relation_2} the {ref_obj.category}.",
+            "Take the {obj.category} {spatial_relation_1} or {spatial_relation_2} the {ref_obj.category}.",
+        ],
+    },
+)
+
+register_instruction_template(
+    "spatial_pick_not",
+    {
+        "actor_descriptions": {
+            "pick": "{obj.category} that is not {spatial_relation} the {ref_obj.category}"
+        },
+        "fixed": "Pick the {obj.category} that is not {spatial_relation} the {ref_obj.category}",
+        "variants": [
+            "Pick up a {obj.category} that is not {spatial_relation} the {ref_obj.category}.",
+            "Grab a {obj.category} that is not {spatial_relation} the {ref_obj.category}.",
+            "Lift a {obj.category} that is not {spatial_relation} the {ref_obj.category}.",
+            "Grasp a {obj.category} that is not {spatial_relation} the {ref_obj.category}.",
+            "Take a {obj.category} that is not {spatial_relation} the {ref_obj.category}.",
+        ],
+    },
+)
+
+register_instruction_template(
+    "place_a2b_pick_or",
+    {
+        "actor_descriptions": {
+            "pick": "{actor1.category} or {actor1_alt.category}",
+            "place": "{actor2.description}",
+        },
+        "fixed": "Place {actor1.category} or {actor1_alt.category} into {actor2.description}",
+        "variants": [
+            "Put a {actor1.category} or a {actor1_alt.category} into the {actor2.description}.",
+            "Place a {actor1.category} or a {actor1_alt.category} inside the {actor2.description}.",
+            "Move a {actor1.category} or a {actor1_alt.category} into the {actor2.description}.",
+        ],
+    },
+)
+
+register_instruction_template(
+    "place_a2b_pick_not",
+    {
+        "actor_descriptions": {
+            "pick": "{scope_name} that is not {actor1.category}",
+            "place": "{actor2.description}",
+        },
+        "fixed": "Place a {scope_name} that is not {actor1.category} into {actor2.description}",
+        "variants": [
+            "Put a {scope_name} that is not a {actor1.category} into the {actor2.description}.",
+            "Place a {scope_name} that is not a {actor1.category} inside the {actor2.description}.",
+            "Move any {scope_name} except the {actor1.category} into the {actor2.description}.",
+        ],
+    },
+)
+
+register_instruction_template(
+    "place_a2b_place_or",
+    {
+        "actor_descriptions": {
+            "pick": "{actor1.description}",
+            "place": "{actor2.category} or {actor2_alt.category}",
+        },
+        "fixed": "Place {actor1.description} into {actor2.category} or {actor2_alt.category}",
+        "variants": [
+            "Put the {actor1.description} into the {actor2.category} or the {actor2_alt.category}.",
+            "Place the {actor1.description} inside the {actor2.category} or the {actor2_alt.category}.",
+            "Move the {actor1.description} into the {actor2.category} or the {actor2_alt.category}.",
+        ],
+    },
+)
+
+register_instruction_template(
+    "place_a2b_place_not",
+    {
+        "actor_descriptions": {
+            "pick": "{actor1.description}",
+            "place": "container that is not {actor2.category}",
+        },
+        "fixed": "Place {actor1.description} into a container that is not {actor2.category}",
+        "variants": [
+            "Put the {actor1.description} into a container that is not the {actor2.category}.",
+            "Place the {actor1.description} inside a container other than the {actor2.category}.",
+            "Move the {actor1.description} into any container except the {actor2.category}.",
+        ],
+    },
+)

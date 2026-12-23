@@ -33,6 +33,9 @@ from isaaclab.sensors.camera.camera_cfg import CameraCfg as _CameraCfg
 from isaaclab.sensors.camera.tiled_camera_cfg import (
     TiledCameraCfg as _TiledCameraCfg,
 )
+from isaaclab.utils.math import (
+    convert_camera_frame_orientation_convention,
+)
 from isaacsim.core.utils.stage import get_stage_up_axis
 from pydantic import AliasChoices, ConfigDict, Field
 from robo_orchard_core.devices.cameras.camera import CameraBaseCfg
@@ -53,6 +56,8 @@ from robo_orchard_sim.utils.config import (
 )
 
 CameraType = TypeVar("CameraType", bound="Camera | TiledCamera")
+CameraMountType = Literal["external", "wrist"]
+"""Physical camera installation type, independent of scene asset names."""
 
 _FRANKA_CAMERA_PRIM_PATH_MARKERS = (
     "/franka_panda/",
@@ -75,6 +80,13 @@ def _restore_fabric_local_xform(view) -> None:
     ):
         return
 
+    _sync_fabric_local_xform_from_usd(view)
+
+
+def _sync_fabric_local_xform_from_usd(
+    view, env_ids: Sequence[int] | None = None
+) -> None:
+    """Mirror authored local transforms without invalidating Fabric views."""
     import usdrt
     from pxr import Usd, UsdGeom
     from usdrt import Gf as RtGf
@@ -91,11 +103,10 @@ def _restore_fabric_local_xform(view) -> None:
         fabric_stage.GetFabricId(),
         fabric_stage.GetStageIdAsStageId(),
     )
-    for usd_prim, prim_path in zip(
-        view.prims,
-        view.prim_paths,
-        strict=True,
-    ):
+    indices = range(len(view.prims)) if env_ids is None else env_ids
+    for index in indices:
+        usd_prim = view.prims[index]
+        prim_path = view.prim_paths[index]
         usd_local = UsdGeom.Xformable(usd_prim).GetLocalTransformation(
             Usd.TimeCode.Default()
         )
@@ -116,6 +127,43 @@ def _restore_fabric_local_xform(view) -> None:
     view._fabric_usd_sync_done = True
 
 
+def _get_local_camera_poses(
+    camera: Camera | TiledCamera,
+    env_ids: Sequence[int] | None,
+    convention: Literal["opengl", "ros", "world"],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Read the camera mount through the Isaac view adapter."""
+    if not camera.is_initialized:
+        raise RuntimeError("Camera must be initialized before reading poses.")
+    positions, orientations = camera._view.get_local_poses(env_ids)
+    orientations = convert_camera_frame_orientation_convention(
+        orientations, origin="opengl", target=convention
+    )
+    return positions.clone(), orientations.clone()
+
+
+def _set_local_camera_poses(
+    camera: Camera | TiledCamera,
+    positions: torch.Tensor,
+    orientations: torch.Tensor,
+    env_ids: Sequence[int] | None,
+    convention: Literal["opengl", "ros", "world"],
+) -> None:
+    """Write USD and Fabric mounts together and invalidate captured data."""
+    if not camera.is_initialized:
+        raise RuntimeError("Camera must be initialized before setting poses.")
+    if env_ids is not None and len(env_ids) == 0:
+        return
+    orientations = convert_camera_frame_orientation_convention(
+        orientations, origin=convention, target="opengl"
+    )
+    camera._view.set_local_poses(positions, orientations, env_ids)
+    # IsaacLab's local setter writes USD even in Fabric mode. Rendering and
+    # pose observations must see the same updated mount in both backends.
+    _sync_fabric_local_xform_from_usd(camera._view, env_ids)
+    camera.reset(env_ids)
+
+
 class Camera(_Camera, IsaacCameraMixin):
     """Wrapper class for isaac lab Camera.
 
@@ -129,16 +177,45 @@ class Camera(_Camera, IsaacCameraMixin):
     """
 
     def __init__(self, cfg: CameraCfg | SemanticCameraCfg | _CameraCfg):
+        self._mount_type: CameraMountType = (
+            cfg.mount_type if isinstance(cfg, CameraCfg) else "external"
+        )
         IsaacCameraMixin.__init__(self, cfg)
         if isinstance(cfg, (CameraCfg, SemanticCameraCfg)):
-            dict_cfg = cfg.__dict__
+            dict_cfg = dict(cfg.__dict__)
+            dict_cfg.pop("mount_type")
             _Camera.__init__(self, _CameraCfg(**dict_cfg))
         else:
             _Camera.__init__(self, cfg)
 
     @property
+    def mount_type(self) -> CameraMountType:
+        """Return project metadata not forwarded to Isaac configuration."""
+        return self._mount_type
+
+    @property
     def local_frame_id(self) -> str:
         return self.cfg.prim_path
+
+    def get_local_poses(
+        self,
+        env_ids: Sequence[int] | None = None,
+        convention: Literal["opengl", "ros", "world"] = "ros",
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return parent-frame positions (m) and wxyz camera orientations."""
+        return _get_local_camera_poses(self, env_ids, convention)
+
+    def set_local_poses(
+        self,
+        positions: torch.Tensor,
+        orientations: torch.Tensor,
+        env_ids: Sequence[int] | None = None,
+        convention: Literal["opengl", "ros", "world"] = "ros",
+    ) -> None:
+        """Set parent-frame mounts without changing the parent attachment."""
+        _set_local_camera_poses(
+            self, positions, orientations, env_ids, convention
+        )
 
     def _update_buffers_impl(self, env_ids: Sequence[int]):
         super()._update_buffers_impl(env_ids)
@@ -181,15 +258,45 @@ class TiledCamera(_TiledCamera, IsaacCameraMixin):
     """
 
     def __init__(self, cfg: CameraCfg | _TiledCameraCfg):
+        self._mount_type: CameraMountType = (
+            cfg.mount_type if isinstance(cfg, CameraCfg) else "external"
+        )
         IsaacCameraMixin.__init__(self, cfg)
         if isinstance(cfg, CameraCfg):
-            _TiledCamera.__init__(self, _TiledCameraCfg(**cfg.__dict__))
+            dict_cfg = dict(cfg.__dict__)
+            dict_cfg.pop("mount_type")
+            _TiledCamera.__init__(self, _TiledCameraCfg(**dict_cfg))
         else:
             _TiledCamera.__init__(self, cfg)
 
     @property
+    def mount_type(self) -> CameraMountType:
+        """Return project metadata not forwarded to Isaac configuration."""
+        return self._mount_type
+
+    @property
     def local_frame_id(self) -> str:
         return self.cfg.prim_path
+
+    def get_local_poses(
+        self,
+        env_ids: Sequence[int] | None = None,
+        convention: Literal["opengl", "ros", "world"] = "ros",
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return parent-frame positions (m) and wxyz camera orientations."""
+        return _get_local_camera_poses(self, env_ids, convention)
+
+    def set_local_poses(
+        self,
+        positions: torch.Tensor,
+        orientations: torch.Tensor,
+        env_ids: Sequence[int] | None = None,
+        convention: Literal["opengl", "ros", "world"] = "ros",
+    ) -> None:
+        """Set parent-frame mounts without changing the parent attachment."""
+        _set_local_camera_poses(
+            self, positions, orientations, env_ids, convention
+        )
 
     def _update_buffers_impl(self, env_ids: Sequence[int]):
         super()._update_buffers_impl(env_ids)
@@ -339,6 +446,9 @@ class CameraCfg(SensorBaseCfg[CameraType], CameraBaseCfg[CameraType]):
     """
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    mount_type: CameraMountType = "external"
+    """Installation metadata preserved in project config, not Isaac config."""
 
     offset: CameraOffset = CameraOffset()
     """The offset pose of the sensor's frame from the sensor's parent frame.

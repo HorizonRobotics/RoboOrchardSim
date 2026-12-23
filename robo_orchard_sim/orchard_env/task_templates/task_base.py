@@ -77,11 +77,16 @@ class TaskBase(ABC):
     cannot do without. Anything else the YAML provides — clutter,
     layout anchors — is spawned and reset like the rest but is not
     part of the contract.
+
+    Composite leaves declare their validator criterion names in
+    ``evaluation_criteria_names`` so they can be reported before activation.
     """
 
     EPISODE_META_RECORD_KEY = "episode/meta_dict"
+    STEP_DATA_RECORD_KEY = "step/data"
 
     roles: ClassVar[dict[str, "RoleSpec"]] = {}
+    evaluation_criteria_names: ClassVar[tuple[str, ...]] = ()
 
     def __init__(
         self,
@@ -177,9 +182,9 @@ class TaskBase(ABC):
     def get_record_terms(self) -> Mapping[str, RecordTermBaseCfg]:
         """Return task-specific record term fragments.
 
-        Every task records episode metadata the same way, so that term
-        lives here rather than in each subclass. Per-frame object poses
-        are only recorded when the task actually owns objects.
+        Every task records episode metadata and per-step data the same way,
+        so those terms live here rather than in each subclass.
+        Object poses are only recorded when the task actually owns objects.
         """
         terms: dict[str, RecordTermBaseCfg] = {
             "meta_dict_term": McapDictTermCfg(
@@ -188,6 +193,12 @@ class TaskBase(ABC):
                 # Use the task-level metadata record key contract.
                 key=TaskBase.EPISODE_META_RECORD_KEY,
                 record_mode="once",
+            ),
+            "step_data_term": McapDictTermCfg(
+                topic="/step_data",
+                fps=30.0,
+                key=TaskBase.STEP_DATA_RECORD_KEY,
+                record_mode="step",
             ),
         }
         if self.get_operable_scene_names():
@@ -226,14 +237,25 @@ class TaskBase(ABC):
 
         Left to each task rather than defaulting here: which objects a
         role may draw from is a task-level decision. A pick task may
-        rotate through its clutter as well as its declared target, while
-        a layout-driven one must stay with what the layout named.
+        rotate through its clutter as well as its declared target.
 
         ``swap`` asks for the widest candidate set the task considers valid
         for this role. A task with nothing to rotate through returns the
         same single candidate either way, which keeps swap a no-op for tasks
         that cannot support it.
         """
+
+    def build_subtask_queue(
+        self, seed: int, num_rounds: int
+    ) -> list[dict[str, "TargetRef"]]:
+        """Build ordered target bindings for rounds within one episode.
+
+        Tasks opt in by overriding this method. Single-round evaluation
+        does not require queue support.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support a subtask queue"
+        )
 
     def get_role_scene_entities(
         self,

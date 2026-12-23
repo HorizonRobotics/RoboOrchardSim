@@ -164,8 +164,11 @@ Configs and MCAP recordings go to `config/` and `data/` under
 
 Edit [eval_example.yaml](examples/manipulation-app/configs/eval_example.yaml)
 to set the policy, asset/split paths, and tasks. It defaults to a dummy policy;
-configure your model for actual evaluation. Each task specifies a registered
-`task_type` and optionally a task `yaml`. Set `split_type` to
+for remote model inference, start a compatible WebSocket policy service
+and set `policy.model_type: server`. Point `policy.model_yaml` to a
+[connection YAML](robo_orchard_sim/policy/configs/server.yaml) with
+`policy: server` and the server's `host` and `port`. Each task specifies a
+registered `task_type` and optionally a task `yaml`. Set `split_type` to
 `seen`, `unseen_instance`, or `unseen_category` to override the task YAML's
 split selection; omit it to use the task YAML. `split_type` cannot be combined
 with `batch_plan`.
@@ -183,10 +186,33 @@ Recording defaults to all episodes; add `--num-record 10` to record only the
 first 10 episodes per task (`0` records none).
 `--num-record` takes effect only with `--enable-recording`.
 
+For RGB-based policies that do not need depth recordings, set
+`camera_mode: rgb_only` under `defaults`, an individual task, or a
+`task_indexes` entry in the evaluation YAML. This renders only RGB from
+each camera, keeps RGB calibration and transforms in MCAP, and omits depth
+recordings. Policies that declare a depth requirement cannot use this mode.
+The default `camera_mode: native` keeps the environment camera configuration.
+For remote policies, keep `native` unless the model does not need depth.
+Model-specific observation requirements are checked on the server. The
+client still accepts `remote_policy_type` for Supervisor compatibility,
+but the value does not affect the observations sent.
+
+To stop an episode on a wrong pick or placement, set `negative_validation: true`
+under `defaults` or an individual task in the **evaluation config** (default:
+`false`). Only steps that move a whole rigid object to a rigid receiver are
+monitored, including individual steps of a composite. Lifting another registered
+movable rigid object can trigger `wrong_object_lifted`. Placing the specified
+object in another declared rigid receiver or one tagged `is_container` can
+trigger `wrong_place_target`. Simply missing the intended receiver is not a
+violation. A confirmed violation stops the episode with `negative_violation`;
+the episode metrics retain the evidence and the progress earned on that frame.
+The regular `validator_output` log still shows the full positive result every
+50 steps. Negative events appear immediately on separate `[negative_validation]`
+lines; a monitored episode without a confirmed violation ends with one
+`triggered=false` line.
+
 Results go to `eval_result/run_001/`: `summary.json` contains leaderboard
 scores, and each task instance has its own subdirectory.
-To serve a model from a separate Python environment, use
-[robo_orchard_server](robo_orchard_server/README.md).
 
 ## License
 

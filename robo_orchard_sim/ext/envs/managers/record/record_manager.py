@@ -17,10 +17,18 @@ from __future__ import annotations
 import copy
 import os
 from datetime import datetime, timedelta
-from typing import Any, Callable, Dict, Generic, Mapping, Protocol, Sequence
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Dict,
+    Generic,
+    Mapping,
+    Protocol,
+    Sequence,
+)
 
 from google.protobuf.timestamp_pb2 import Timestamp
-from mcap_protobuf.writer import Writer
 from robo_orchard_core.envs.managers.manager_base import (
     EnvType_co,
     ManagerBase,
@@ -39,6 +47,9 @@ from robo_orchard_sim.ext.envs.managers.record.record_term_base import (
     RecordTermBaseCfg,
 )
 from robo_orchard_sim.utils.config import ClassType_co
+
+if TYPE_CHECKING:
+    from mcap_protobuf.writer import Writer
 
 
 class RecordMessage(Protocol):
@@ -66,6 +77,8 @@ class McapRecorder:
         self._id = recorder_id
 
     def start(self) -> None:
+        from mcap_protobuf.writer import Writer
+
         os.makedirs(os.path.dirname(self._file_path), exist_ok=True)
         self._file = open(self._file_path, "wb")
         self._writer = Writer(self._file)
@@ -144,14 +157,21 @@ class RecordManager(ManagerBase[EnvType_co, "RecordManagerCfg"]):
         self,
         obs: dict[str, Any] | None,
         cur_time: datetime | None = None,
-    ) -> None:
+        *,
+        step_count: int | None = None,
+        final: bool = False,
+    ) -> bool:
+        """Process a frame if recording, and return whether it was accepted."""
+        if step_count is None:
+            step_count = self._env.step_count
         self._last_obs = copy.deepcopy(obs) if obs is not None else None
         decision = self._controller.on_post_step(obs)
         if decision.start and not self._running:
             self._start_recording(
-                start_time=self._get_episode_datetime(self._env.step_count)
+                start_time=self._get_episode_datetime(step_count)
             )
-        if self._running:
+        accepted = self._running
+        if accepted:
             self._record_terms(
                 self._merge_record_input(obs),
                 record_modes=("step",),
@@ -159,15 +179,16 @@ class RecordManager(ManagerBase[EnvType_co, "RecordManagerCfg"]):
                     lambda _term_cfg: (
                         self._to_proto_timestamp(cur_time)
                         if cur_time is not None
-                        else self._get_episode_timestamp(self._env.step_count)
+                        else self._get_episode_timestamp(step_count)
                     )
                 ),
-                step_filtered=True,
+                step_filtered=not final,
             )
             self._record_step_count += 1
         self._step_user_data = {}
         if decision.stop and self._running:
             self._stop_recording()
+        return accepted
 
     def record_pre_reset(self) -> None:
         decision = self._controller.on_pre_reset(self._last_obs)

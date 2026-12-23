@@ -26,23 +26,31 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import yaml
-from pydantic import Field
+from pydantic import Field, model_validator
 from robo_orchard_core.utils.config import Config
 from typing_extensions import Literal
 
 if TYPE_CHECKING:
+    from robo_orchard_sim.asset_manager.registry import AssetRegistry
     from robo_orchard_sim.asset_manager.resolver.asset_resolver import (
         AssetResolver,
     )
+    from robo_orchard_sim.orchard_env.assets.task_assets import TaskAssets
     from robo_orchard_sim.orchard_env.embodiments.embodiment_base import (
         EmbodimentBase,
     )
     from robo_orchard_sim.orchard_env.orchard_env import OrchardEnv
+    from robo_orchard_sim.orchard_env.scene.generated_usd_scene import (
+        GeneratedUsdScene,
+    )
     from robo_orchard_sim.orchard_env.scene.scene_base import SceneBase
     from robo_orchard_sim.task_components.instructions.base import (
         InstructionWrapper,
     )
-    from robo_orchard_sim.task_components.role_registry import RoleRegistry
+    from robo_orchard_sim.task_components.role_registry import (
+        RoleRegistry,
+        TargetRef,
+    )
     from robo_orchard_sim.task_components.trajs_gen.base_executor import (
         BaseExecutorCfg,
     )
@@ -91,6 +99,13 @@ class TaskConfig(Config):
     params: dict[str, Any] = Field(default_factory=dict)
 
 
+class RecordConfig(Config):
+    """Independent image and ordinary-data recording rates in Hz."""
+
+    image_fps: float = Field(default=30.0, gt=0, allow_inf_nan=False)
+    data_fps: float = Field(default=30.0, gt=0, allow_inf_nan=False)
+
+
 class TaskDefinitionConfig(Config):
     """Typed task-definition YAML payload."""
 
@@ -98,8 +113,19 @@ class TaskDefinitionConfig(Config):
     embodiment: EmbodimentConfig | None = None
     instruction: InstructionConfig | None = None
     asset_configs: dict[str, dict[str, Any]] | None = None
-    layout: str | None = None
     task: TaskConfig | None = None
+    record: RecordConfig = Field(default_factory=RecordConfig)
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_fixed_layout(cls, value: object) -> object:
+        """Reject retired layouts instead of silently sampling poses."""
+        if isinstance(value, dict) and "layout" in value:
+            raise ValueError(
+                "Fixed layout JSON support was removed; remove the "
+                "top-level 'layout' field from the task YAML."
+            )
+        return value
 
 
 def register_scene(
@@ -131,6 +157,12 @@ def register_embodiment(
 
 
 def _bootstrap_scene_registry() -> None:
+    if "generated_usd" not in SCENE_REGISTRY:
+        from robo_orchard_sim.orchard_env.scene.generated_usd_scene import (
+            GeneratedUsdScene,
+        )
+
+        register_scene("generated_usd", GeneratedUsdScene)
     if "plane_table" not in SCENE_REGISTRY:
         from robo_orchard_sim.orchard_env.scene.plane_table_scene import (
             PlaneTableScene,
@@ -178,7 +210,9 @@ def _bootstrap_embodiment_registry() -> None:
         register_embodiment("panda_droid", PandaDroidEmbodiment)
 
 
-def build_scene(cfg: SceneConfig) -> "SceneBase":
+def build_scene(
+    cfg: SceneConfig, *, registry: "AssetRegistry | None" = None
+) -> "SceneBase":
     """Construct a scene from registry-backed scene config."""
     _bootstrap_scene_registry()
     try:
@@ -188,13 +222,16 @@ def build_scene(cfg: SceneConfig) -> "SceneBase":
         raise ValueError(
             f"Unknown scene {cfg.type!r}. Known scenes: {known_scenes}."
         ) from exc
+    params = dict(cfg.params)
+    if cfg.type == "generated_usd":
+        params["registry"] = registry
     return scene_cls(
         num_envs=cfg.num_envs,
         env_spacing=cfg.env_spacing,
         physics_fps=cfg.physics_fps,
         render_fps=cfg.render_fps,
         step_fps=cfg.step_fps,
-        **cfg.params,
+        **params,
     )
 
 
@@ -236,6 +273,10 @@ class TaskDefinition(ABC):
           physics_fps: 600
           render_fps: 30
           step_fps: 30
+
+        record:
+          image_fps: 30
+          data_fps: 30
 
         embodiment:
           type: dualarm_piper
@@ -300,6 +341,13 @@ class TaskDefinition(ABC):
         if isinstance(cls.scene, str):
             return build_scene(SceneConfig(type=cls.scene))
         return cls.scene
+
+    @classmethod
+    def resolve_record_config(
+        cls, config_path: str | None = None
+    ) -> RecordConfig:
+        """Resolve recording rates independently of scene clocks."""
+        return cls._load_config(config_path=config_path).record
 
     @classmethod
     def resolve_embodiment(
@@ -385,6 +433,121 @@ class TaskDefinition(ABC):
         if cfg is None:
             return {}
         return dict(cfg.params)
+
+    @staticmethod
+    def _parse_fixed_scene_bindings(
+        raw: Any, roles: tuple[str, ...]
+    ) -> dict[str, TargetRef]:
+        from robo_orchard_sim.task_components.role_registry import TargetRef
+
+        if not isinstance(raw, dict) or set(raw) != set(roles):
+            expected = " and ".join(roles)
+            raise ValueError(f"role_bindings requires exactly {expected}")
+        bindings = {}
+        for role, target in raw.items():
+            if not isinstance(target, dict) or set(target) != {"scene_name"}:
+                raise ValueError(
+                    f"role_bindings.{role} requires only scene_name"
+                )
+            scene_name = target["scene_name"]
+            if not isinstance(scene_name, str) or not scene_name.strip():
+                raise ValueError(
+                    f"role_bindings.{role}.scene_name must be non-empty"
+                )
+            bindings[role] = TargetRef(scene_name)
+        return bindings
+
+    @classmethod
+    def _build_generated_usd_scene(
+        cls,
+        scene_cfg: SceneConfig,
+        *,
+        registry: AssetRegistry,
+        config_path: str | None,
+    ) -> GeneratedUsdScene:
+        from robo_orchard_sim.orchard_env.scene.generated_usd_scene import (
+            GeneratedUsdScene,
+        )
+
+        usd_path = scene_cfg.params.get("usd_path")
+        if not isinstance(usd_path, str) or not usd_path.strip():
+            raise ValueError("generated_usd scene requires usd_path")
+        config_dir = cls._resolve_config_path(config_path).parent
+        scene_cfg = scene_cfg.model_copy(
+            update={
+                "params": {
+                    **scene_cfg.params,
+                    "usd_path": cls._resolve_asset_path(usd_path, config_dir),
+                }
+            }
+        )
+        scene = build_scene(scene_cfg, registry=registry)
+        if not isinstance(scene, GeneratedUsdScene):
+            raise TypeError("generated_usd must construct GeneratedUsdScene")
+        return scene
+
+    @staticmethod
+    def _fixed_rigid_role_assets(
+        scene: GeneratedUsdScene, bindings: dict[str, TargetRef]
+    ) -> TaskAssets:
+        from robo_orchard_sim.orchard_env.assets import RigidObjectSpec
+        from robo_orchard_sim.orchard_env.assets.task_assets import TaskAssets
+
+        role_candidates = {}
+        for role, binding in bindings.items():
+            spec = scene.object_specs.get(binding.scene_name)
+            if spec is None:
+                raise ValueError(
+                    f"{role}: unknown scene instance {binding.scene_name!r}"
+                )
+            if not isinstance(spec, RigidObjectSpec):
+                raise ValueError(
+                    f"{role}: {binding.scene_name!r} must be a rigid object"
+                )
+            role_candidates[role] = [spec]
+        return TaskAssets(role_candidates=role_candidates)
+
+    @classmethod
+    def build_task_from_assets(
+        cls, *, assets, config_path=None, role_bindings=None
+    ):
+        """Construct an original leaf without sampling or scene assembly."""
+        raise NotImplementedError(
+            f"{cls.namespace} does not support prepared assets"
+        )
+
+    @classmethod
+    def validate_explicit_assets(
+        cls, *, assets, registry, role_bindings, config_path=None
+    ) -> None:
+        """Check explicit constraints without invoking the asset sampler."""
+        from robo_orchard_sim.asset_manager.registry.types import AssetFilter
+
+        configs = cls.explicit_asset_constraints(
+            config_path=config_path, role_bindings=role_bindings
+        )
+        for role_id, specs in assets.role_candidates.items():
+            request = configs.get(role_id, {})
+            for spec in specs:
+                meta = registry.get_meta(spec.uuid)
+                criteria = dict(request.get("filter", {}))
+                if not AssetFilter(**criteria).matches(meta):
+                    raise ValueError(
+                        f"{role_id}: {spec.scene_name} violates asset filter"
+                    )
+                if "uuid" in request and request["uuid"] != meta.uuid:
+                    raise ValueError(f"{role_id}: UUID constraint mismatch")
+                if (
+                    "usd_path" in request
+                    and Path(request["usd_path"]).resolve()
+                    != Path(meta.usd_path).resolve()
+                ):
+                    raise ValueError(f"{role_id}: USD path mismatch")
+
+    @classmethod
+    def explicit_asset_constraints(cls, *, config_path, role_bindings):
+        """Return family-owned requirements for already selected assets."""
+        return cls.resolve_asset_configs(config_path=config_path) or {}
 
     @classmethod
     @abstractmethod

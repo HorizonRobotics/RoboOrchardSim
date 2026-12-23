@@ -16,13 +16,10 @@
 # permissions and limitations under the License.
 
 from __future__ import annotations
-import asyncio
 import importlib
 import json
 import struct
-import subprocess
 import sys
-import threading
 import types
 from pathlib import Path
 from unittest.mock import Mock
@@ -145,29 +142,7 @@ def build_public_test_observation() -> dict:
     }
 
 
-def build_openpi_test_observation() -> dict:
-    camera_obs = {
-        "rgb": Sensor(
-            torch.zeros((1, 2, 2, 3), dtype=torch.uint8),
-            intrinsic_matrices=torch.eye(3).unsqueeze(0),
-        ),
-        "depth": Sensor(torch.ones((1, 2, 2, 1))),
-    }
-    return {
-        "/camera": {
-            "left_hand_camera_term": camera_obs,
-            "right_hand_camera_term": camera_obs,
-            "static_camera_term": camera_obs,
-        },
-        "/robot": {
-            "left_joint_position": torch.ones((1, 7)),
-            "right_joint_position": torch.ones((1, 7)),
-        },
-        "instruction": "pick apple",
-    }
-
-
-def build_openpi_canonical_observation() -> CanonicalPolicyInput:
+def build_dualarm_canonical_observation() -> CanonicalPolicyInput:
     camera_obs = {
         "rgb": Sensor(
             torch.zeros((1, 2, 2, 3), dtype=torch.uint8),
@@ -312,44 +287,6 @@ def encode_tensor_payload_for_test(tensor: torch.Tensor) -> dict:
     }
 
 
-def extract_canonical_obs_data_for_test(
-    observations: CanonicalPolicyInput,
-) -> dict:
-    obs: dict = {
-        "format": "canonical",
-        "instruction": observations.instruction,
-    }
-    if observations.action_layout is not None:
-        obs["action_layout"] = observations.action_layout.to_payload()
-
-    cameras: dict = {}
-    for slot, camera_obs in observations.cameras.items():
-        cam: dict = {}
-        if "rgb" in camera_obs:
-            rgb = camera_obs["rgb"]
-            cam["rgb"] = encode_tensor_payload_for_test(rgb.sensor_data)
-            if rgb.intrinsic_matrices is not None:
-                cam["intrinsic_matrices"] = encode_tensor_payload_for_test(
-                    rgb.intrinsic_matrices
-                )
-            if rgb.pose is not None:
-                cam["pose"] = {
-                    "xyz": encode_tensor_payload_for_test(rgb.pose.xyz),
-                    "quat": encode_tensor_payload_for_test(rgb.pose.quat),
-                }
-        if "depth" in camera_obs:
-            cam["depth"] = encode_tensor_payload_for_test(
-                camera_obs["depth"].sensor_data
-            )
-        cameras[slot] = cam
-    obs["cameras"] = cameras
-    obs["manipulators"] = {
-        slot: encode_value_for_test(manipulator_obs)
-        for slot, manipulator_obs in observations.manipulators.items()
-    }
-    return obs
-
-
 def decode_binary_message_for_test(message: bytes) -> dict:
     header_len = struct.unpack("!Q", message[:8])[0]
     header_end = 8 + header_len
@@ -378,19 +315,17 @@ def decode_binary_message_for_test(message: bytes) -> dict:
     return inject(header_payload)
 
 
-def test_policy_server_module_given_help_flag_exits_successfully() -> None:
-    result = subprocess.run(
-        [sys.executable, "-m", "robo_orchard_sim.policy.server", "--help"],
-        cwd=_REPO_ROOT,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-
-    assert result.returncode == 0
-    assert "Policy WebSocket Server" in result.stdout
-    assert "--model-type" in result.stdout
-    assert "--model-yaml" in result.stdout
+@pytest.mark.parametrize(
+    "policy_name",
+    ["cosmos", "dreamzero", "groot", "holobrain", "motus", "openpi"],
+)
+def test_create_policy_from_model_cfg_retired_policy_gives_migration_hint(
+    policy_name: str,
+) -> None:
+    with pytest.raises(ValueError, match="model_type: server"):
+        load_factory_module().create_policy_from_model_cfg(
+            {"policy": policy_name}
+        )
 
 
 def test_create_policy_from_model_cfg_given_server_policy_returns_cfg():
@@ -529,103 +464,73 @@ def test_policy_client_request_sequence_given_camera_obs_returns_sequence(
     )
 
 
-def test_policy_client_request_action_sequence_given_openpi_type_omits_depth(
-    monkeypatch,
+@pytest.mark.parametrize(
+    "remote_type", ["openpi", "holobrain", "full", "legacy-label"]
+)
+def test_policy_client_legacy_profile_preserves_canonical_camera(
+    monkeypatch, remote_type: str
 ) -> None:
     fake_ws = Mock()
-    server_module = load_server_module()
-    fake_ws.recv.return_value = encode_binary_message_for_test(
-        {
-            "actions": encode_value_for_test(
-                [
-                    UnifiedJointCommand.from_specs(
-                        torch.tensor(
-                            [[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]],
-                            dtype=torch.float32,
-                        ),
-                        ["left_joint[1-6]"],
-                    )
-                ]
-            ),
-            "logging_tag": "remote-eval",
-        }
-    )
+    fake_ws.recv.return_value = encode_binary_message_for_test({"actions": []})
     install_fake_websocket_client(monkeypatch, fake_ws)
-    client = server_module.PolicyClient(
-        host="127.0.0.1",
-        port=8765,
-        remote_policy_type="openpi",
-    )
 
-    sequence = client.request_action_sequence(
-        build_openpi_canonical_observation()
-    )
+    with load_server_module().PolicyClient(
+        remote_policy_type=remote_type
+    ) as client:
+        client.request_action_sequence(build_dualarm_canonical_observation())
 
     request = decode_binary_message_for_test(fake_ws.send.call_args.args[0])
-    assert request["obs_data"]["format"] == "canonical"
-    compact_camera = request["obs_data"]["cameras"]["left_wrist"]
-    assert set(compact_camera) == {"depth", "intrinsic_matrices", "rgb"}
-    assert "pose" not in compact_camera
-    assert sequence[0].select("left_joint1")[0, 0].item() == 1.0
+    observations = request["obs_data"]
+    assert (
+        observations["format"],
+        set(observations["cameras"]["left_wrist"]),
+    ) == (
+        "canonical",
+        {"depth", "intrinsic_matrices", "rgb"},
+    )
 
 
-def test_policy_client_request_action_sequence_single_arm_openpi_keeps_layout(
+def test_policy_client_single_arm_observation_preserves_action_layout(
     monkeypatch,
 ) -> None:
     fake_ws = Mock()
-    server_module = load_server_module()
-    fake_ws.recv.return_value = encode_binary_message_for_test(
-        {
-            "actions": encode_value_for_test(
-                [
-                    UnifiedJointCommand.from_specs(
-                        torch.tensor(
-                            [[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]],
-                            dtype=torch.float32,
-                        ),
-                        ["panda_joint[1-7]"],
-                    )
-                ]
-            ),
-            "logging_tag": "remote-eval",
-        }
-    )
+    fake_ws.recv.return_value = encode_binary_message_for_test({"actions": []})
     install_fake_websocket_client(monkeypatch, fake_ws)
-    client = server_module.PolicyClient(
-        host="127.0.0.1",
-        port=8765,
-        remote_policy_type="openpi",
-    )
 
-    client.request_action_sequence(build_single_arm_canonical_observation())
+    with load_server_module().PolicyClient(
+        remote_policy_type="openpi",
+    ) as client:
+        client.request_action_sequence(
+            build_single_arm_canonical_observation()
+        )
 
     request = decode_binary_message_for_test(fake_ws.send.call_args.args[0])
-    assert request["obs_data"]["format"] == "canonical"
-    assert request["obs_data"]["action_layout"]["manipulator_order"] == [
-        "single_arm"
-    ]
-    assert "camera_slots" not in request["obs_data"]["action_layout"]
-    assert "camera_order" not in request["obs_data"]["action_layout"]
+    action_layout = request["obs_data"]["action_layout"]
+    assert action_layout["manipulator_order"] == ["single_arm"]
+    assert action_layout.keys().isdisjoint({"camera_slots", "camera_order"})
 
 
-def test_policy_client_request_action_sequence_openpi_raw_obs_raises(
-    monkeypatch,
+@pytest.mark.parametrize(
+    "remote_type", ["openpi", "holobrain", "legacy-label"]
+)
+def test_policy_client_legacy_profile_encodes_raw_observation(
+    monkeypatch, remote_type: str
 ) -> None:
     fake_ws = Mock()
-    server_module = load_server_module()
+    fake_ws.recv.return_value = encode_binary_message_for_test({"actions": []})
     install_fake_websocket_client(monkeypatch, fake_ws)
-    client = server_module.PolicyClient(
-        host="127.0.0.1",
-        port=8765,
-        remote_policy_type="openpi",
-    )
+    observation = build_public_test_observation()
 
-    try:
-        client.request_action_sequence(build_openpi_test_observation())
-    except ValueError as exc:
-        assert "CanonicalPolicyInput" in str(exc)
-    else:
-        raise AssertionError("Expected ValueError for raw openpi observations")
+    with load_server_module().PolicyClient() as client:
+        client.request_action_sequence(observation)
+    full_request = fake_ws.send.call_args.args[0]
+
+    with load_server_module().PolicyClient(
+        remote_policy_type=remote_type
+    ) as client:
+        client.request_action_sequence(observation)
+
+    assert fake_ws.send.call_args.args[0] == full_request
 
 
 def test_server_policy_reset_given_remote_client_sends_reset_request(
@@ -702,118 +607,174 @@ def test_server_policy_act_given_cached_remote_sequence_reuses_local_cache(
     )
 
 
-def test_policy_websocket_server_handle_canonical_obs_applies_instruction(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.fixture
+def pending_server_policy(monkeypatch):
+    server_module = load_server_module()
+    fake_ws = Mock()
+    fake_ws.recv.return_value = encode_binary_message_for_test(
+        {
+            "actions": encode_value_for_test(
+                [
+                    {
+                        "left_robot_joint_position": torch.full(
+                            (1, 6), float(index)
+                        )
+                    }
+                    for index in (1, 2)
+                ]
+            )
+        }
+    )
+    connect = install_fake_websocket_client(monkeypatch, fake_ws)
+    policy = server_module.ServerPolicy(
+        server_module.ServerPolicyCfg(host="127.0.0.1", port=8765)
+    )
+    try:
+        yield policy, fake_ws, connect
+    finally:
+        policy.close()
+
+
+def test_server_policy_pending_queries_preserve_cache_without_rpc(
+    pending_server_policy,
 ) -> None:
-    server_module = load_server_module()
+    policy, fake_ws, connect = pending_server_policy
+    connect.side_effect = AssertionError("unexpected network access")
+    observed = [policy.has_pending_actions()]
+    connect.side_effect = None
+    policy.act(build_public_test_observation())
 
-    class _CapturingPolicy:
-        def __init__(self) -> None:
-            self.observations = []
+    connect.side_effect = AssertionError("unexpected network access")
+    fake_ws.send.side_effect = AssertionError("unexpected network access")
+    fake_ws.recv.side_effect = AssertionError("unexpected network access")
+    observed.extend(policy.has_pending_actions() for _query in range(3))
+    second = policy.act(build_public_test_observation())
+    observed.append(policy.has_pending_actions())
 
-        def act(self, observations):
-            self.observations.append(observations)
-            return UnifiedJointCommand.from_specs(
-                torch.tensor([[1.0]], dtype=torch.float32),
-                ["joint1"],
-            )
-
-        def reset(self) -> None:
-            return None
-
-    class _FakeWebsocket:
-        def __init__(self, message: bytes) -> None:
-            self.remote_address = ("127.0.0.1", 8765)
-            self._messages = [message]
-            self.sent = []
-
-        def __aiter__(self):
-            self._iter = iter(self._messages)
-            return self
-
-        async def __anext__(self):
-            try:
-                return next(self._iter)
-            except StopIteration as exc:
-                raise StopAsyncIteration from exc
-
-        async def send(self, message: bytes) -> None:
-            self.sent.append(message)
-
-    policy = _CapturingPolicy()
-    server = server_module.PolicyWebsocketServer(policy=policy)
-    websocket = _FakeWebsocket(
-        encode_binary_message_for_test(
-            {
-                "type": "act",
-                "obs_data": extract_canonical_obs_data_for_test(
-                    build_single_arm_canonical_observation()
-                ),
-                "instruction": "updated instruction",
-            }
-        )
+    assert observed == [False, True, True, True, False]
+    torch.testing.assert_close(
+        second["left_robot_joint_position"].cpu(), torch.full((1, 6), 2.0)
     )
 
-    asyncio.run(server.handle_client(websocket))
 
-    assert len(policy.observations) == 1
-    assert isinstance(policy.observations[0], CanonicalPolicyInput)
-    assert policy.observations[0].instruction == "updated instruction"
+def test_server_policy_reset_with_pending_actions_clears_cache_and_sends_rpc(
+    pending_server_policy,
+) -> None:
+    policy, fake_ws, _connect = pending_server_policy
+    policy.act(build_public_test_observation())
+    observed = [policy.has_pending_actions()]
+    fake_ws.recv.return_value = encode_binary_message_for_test({"ok": True})
+
+    policy.reset()
+    observed.append(policy.has_pending_actions())
+
+    request = decode_binary_message_for_test(fake_ws.send.call_args.args[0])
+    assert observed == [True, False]
+    assert request["type"] == "reset"
 
 
-def test_policy_server_slow_inference_keeps_event_loop_responsive() -> None:
-    server_module = load_server_module()
-    inference_started = threading.Event()
-    allow_inference = threading.Event()
-
-    class _SlowPolicy:
-        def act(self, observations):
-            del observations
-            inference_started.set()
-            allow_inference.wait(timeout=1.0)
-            return UnifiedJointCommand.from_specs(
-                torch.tensor([[1.0]], dtype=torch.float32),
-                ["joint1"],
-            )
-
-    class _FakeWebsocket:
-        def __init__(self, message: bytes) -> None:
-            self.remote_address = ("127.0.0.1", 8765)
-            self._messages = [message]
-            self.sent = []
-
-        def __aiter__(self):
-            self._iter = iter(self._messages)
-            return self
-
-        async def __anext__(self):
-            try:
-                return next(self._iter)
-            except StopIteration as exc:
-                raise StopAsyncIteration from exc
-
-        async def send(self, message: bytes) -> None:
-            self.sent.append(message)
-
-    server = server_module.PolicyWebsocketServer(policy=_SlowPolicy())
-    websocket = _FakeWebsocket(
-        encode_binary_message_for_test(
-            {
-                "type": "act",
-                "obs_data": extract_canonical_obs_data_for_test(
-                    build_single_arm_canonical_observation()
-                ),
-                "instruction": "test instruction",
-            }
-        )
+def test_server_policy_clear_pending_actions_fetches_fresh_without_reset_rpc(
+    pending_server_policy,
+) -> None:
+    policy, fake_ws, _connect = pending_server_policy
+    policy.act(build_public_test_observation())
+    fake_ws.send.side_effect = AssertionError("clear must not send reset RPC")
+    policy.clear_pending_actions()
+    policy.clear_pending_actions()
+    observed = [policy.has_pending_actions()]
+    fake_ws.send.side_effect = None
+    fresh = policy.act(build_public_test_observation())
+    request = decode_binary_message_for_test(fake_ws.send.call_args.args[0])
+    assert (observed, request["type"]) == ([False], "act_sequence")
+    torch.testing.assert_close(
+        fresh["left_robot_joint_position"].cpu(), torch.full((1, 6), 1.0)
     )
 
-    async def run_request() -> bool:
-        request_task = asyncio.create_task(server.handle_client(websocket))
-        started = await asyncio.to_thread(inference_started.wait, 0.5)
-        event_loop_remained_responsive = started and not request_task.done()
-        allow_inference.set()
-        await request_task
-        return event_loop_remained_responsive
 
-    assert asyncio.run(run_request())
+def named_reply(*steps):
+    commands = [
+        UnifiedJointCommand(
+            values=torch.tensor([[float(step), -float(step)]]),
+            joint_names=("panda_joint2", "panda_joint1"),
+        )
+        for step in steps
+    ]
+    return encode_binary_message_for_test(
+        {"actions": encode_value_for_test(commands)}
+    )
+
+
+@pytest.mark.parametrize("lengths", [(1, 3, 2, 1, 3), (15, 15), (1, 1)])
+def test_server_policy_variable_chunks_consume_each_named_step(
+    monkeypatch, lengths
+):
+    module = load_server_module()
+    ws = Mock()
+    install_fake_websocket_client(monkeypatch, ws)
+    start = 1
+    replies = []
+    for length in lengths:
+        replies.append(named_reply(*range(start, start + length)))
+        start += length
+    ws.recv.side_effect = replies
+    policy = module.ServerPolicy(
+        module.ServerPolicyCfg(host="localhost", port=8765)
+    )
+    obs = build_single_arm_canonical_observation()
+    try:
+        actions = [policy.act(obs) for _ in range(sum(lengths))]
+    finally:
+        policy.close()
+    actual = torch.cat(
+        [a.select("panda_joint1", "panda_joint2") for a in actions]
+    )
+    steps = torch.arange(1, start, dtype=torch.float32)
+    torch.testing.assert_close(actual.cpu(), torch.stack([-steps, steps], 1))
+    requests = [
+        decode_binary_message_for_test(c.args[0])
+        for c in ws.send.call_args_list
+    ]
+    assert [r["type"] for r in requests] == ["act_sequence"] * len(lengths)
+
+
+def test_policy_client_canonical_override_preserves_full_observation(
+    monkeypatch,
+):
+    module = load_server_module()
+    ws = Mock()
+    install_fake_websocket_client(monkeypatch, ws)
+    ws.recv.return_value = named_reply(1)
+    obs = build_single_arm_canonical_observation()
+    obs.timestamp_s = 2.5
+    obs.control_dt_s = 0.04
+    with module.PolicyClient(host="localhost", port=8765) as client:
+        client.request_action_sequence(obs, instruction="")
+    request = decode_binary_message_for_test(ws.send.call_args.args[0])
+    data = request["obs_data"]
+    assert (request["instruction"], data["instruction"]) == ("", "pick apple")
+    assert (data["timestamp_s"], data["control_dt_s"]) == (2.5, 0.04)
+    camera = data["cameras"]["wrist"]
+    assert set(camera) == {"rgb", "depth", "intrinsic_matrices", "pose"}
+    assert camera["depth"]["data"] == torch.ones(4).numpy().tobytes()
+
+
+def test_server_policy_reset_mid_chunk_discards_stale_targets(monkeypatch):
+    module = load_server_module()
+    ws = Mock()
+    install_fake_websocket_client(monkeypatch, ws)
+    ws.recv.side_effect = [
+        named_reply(1, 2, 3),
+        encode_binary_message_for_test({"ok": True}),
+        named_reply(7),
+    ]
+    policy = module.ServerPolicy(
+        module.ServerPolicyCfg(host="localhost", port=8765)
+    )
+    obs = build_single_arm_canonical_observation()
+    try:
+        before = policy.act(obs)
+        policy.reset()
+        after = policy.act(obs)
+    finally:
+        policy.close()
+    assert [a.values[0, 0].item() for a in (before, after)] == [1, 7]

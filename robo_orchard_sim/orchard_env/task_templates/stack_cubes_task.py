@@ -41,7 +41,11 @@ from robo_orchard_sim.orchard_env.assets import RigidObjectSpec
 from robo_orchard_sim.orchard_env.assets.task_assets import TaskAssets
 from robo_orchard_sim.orchard_env.task_spec import RoleSpec
 from robo_orchard_sim.orchard_env.task_templates.task_base import TaskBase
+from robo_orchard_sim.orchard_env.task_templates.task_events import (
+    build_camera_reset_terms,
+)
 from robo_orchard_sim.orchard_env.task_templates.task_params import (
+    TaskCameraResetConfig,
     TaskLightResetConfig,
     TaskPoseResetConfig,
     TaskTextureResetConfig,
@@ -88,6 +92,7 @@ class StackCubesTaskParams(Config):
     pose_reset: TaskPoseResetConfig = TaskPoseResetConfig()
     light_reset: TaskLightResetConfig | None = None
     texture_reset: TaskTextureResetConfig | None = None
+    camera_reset: TaskCameraResetConfig | None = None
 
     @model_validator(mode="after")
     def validate_stack_parameters(self) -> "StackCubesTaskParams":
@@ -211,6 +216,7 @@ class StackCubesTask(TaskBase):
                 variant_sort=texture_reset.variant_sort,
                 variant_index_range=texture_reset.variant_index_range,
             )
+        terms.update(build_camera_reset_terms(self.params.camera_reset))
         return EventManagerCfg(terms=terms)
 
     def get_record_terms(self) -> dict[str, RecordTermBaseCfg]:

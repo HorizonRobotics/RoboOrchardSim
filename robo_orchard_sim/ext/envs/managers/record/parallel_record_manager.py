@@ -103,23 +103,35 @@ class ParallelRecordManager(
         if decision.stop and self._running:
             self._stop_recording()
 
-    def record_step(self, obs: dict[str, Any] | None) -> None:
+    def record_step(
+        self,
+        obs: dict[str, Any] | None,
+        *,
+        step_count: int | None = None,
+        final: bool = False,
+    ) -> bool:
+        """Return whether the frame was accepted by the recording queue."""
+        if step_count is None:
+            step_count = self._env.step_count
         self._last_obs = obs
         decision = self._controller.on_post_step(obs)
         if decision.start and not self._running:
             self._start_recording(
-                start_time=self._get_episode_datetime(self._env.step_count)
+                start_time=self._get_episode_datetime(step_count)
             )
+        accepted = False
         if self._running and obs is not None:
-            self._enqueue_snapshot(
+            accepted = self._enqueue_snapshot(
                 obs,
                 event="step",
-                step_count=self._env.step_count,
-                timestamp=self._get_episode_datetime(self._env.step_count),
+                step_count=step_count,
+                timestamp=self._get_episode_datetime(step_count),
+                final=final,
             )
         self._step_user_data = {}
         if decision.stop and self._running:
             self._stop_recording()
+        return accepted
 
     def record_pre_reset(self) -> None:
         decision = self._controller.on_pre_reset(self._last_obs)
@@ -233,10 +245,13 @@ class ParallelRecordManager(
         event: Literal["post_reset", "step"],
         step_count: int,
         timestamp: datetime,
-    ) -> None:
-        slot_id = self._worker.reserve_frame()
+        final: bool = False,
+    ) -> bool:
+        slot_id = self._worker.reserve_frame(
+            wait_timeout=self.cfg.flush_timeout if final else None
+        )
         if slot_id is None:
-            return
+            return False
         started = time.perf_counter()
         try:
             copies = CpuSnapshotCopies(self._snapshot_buffers[slot_id])
@@ -256,7 +271,8 @@ class ParallelRecordManager(
             step_user_data=copy.deepcopy(self._step_user_data),
             episode_user_data=copy.deepcopy(self._episode_user_data),
         )
-        self._worker.enqueue_reserved(snapshot, slot_id)
+        self._worker.enqueue_reserved(snapshot, slot_id, final=final)
+        return True
 
     def _get_episode_datetime(self, step_count: int) -> datetime:
         if self._episode_start_time is None:
@@ -275,3 +291,4 @@ class ParallelRecordManagerCfg(
     class_type: ClassType_co[ParallelRecordManager] = ParallelRecordManager
     queue_capacity: int = 4
     flush_timeout: float = 30.0
+    """Timeout in seconds for terminal enqueue and, separately, close."""

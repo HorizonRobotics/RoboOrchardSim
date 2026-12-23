@@ -42,7 +42,7 @@ class ValidatorRobotContext:
     robot_name: str
     ee_links: tuple[str, ...] = ()
     gripper_joints: tuple[GripperRange, ...] = ()
-    gripper_body_groups: tuple[tuple[str, ...], ...] = ()
+    gripper_body_groups: tuple[tuple[str | tuple[str, ...], ...], ...] = ()
     # (EE link name, TCP translation in that link frame), copied once.
     tcp_offsets: tuple[tuple[str, tuple[float, float, float]], ...] = ()
 
@@ -118,10 +118,12 @@ class ValidatorContext:
         ee_links: list[str] = []
         tcp_offsets: list[tuple[str, tuple[float, float, float]]] = []
         gripper_joints: list[GripperRange] = []
-        gripper_body_groups: list[tuple[str, ...]] = []
+        gripper_body_groups: list[tuple[str | tuple[str, ...], ...]] = []
         seen_ee_links: set[str] = set()
         seen_gripper_joints: set[str] = set()
-        seen_gripper_body_groups: set[tuple[str, ...]] = set()
+        seen_gripper_body_groups: set[tuple[str | tuple[str, ...], ...]] = (
+            set()
+        )
         for robot_info in robot_info_cfgs.values():
             manipulator_profile = robot_info.manipulator_profile
             if manipulator_profile is None:

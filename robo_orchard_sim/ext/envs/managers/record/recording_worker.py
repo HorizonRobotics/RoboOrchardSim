@@ -62,6 +62,7 @@ class _StartCommand:
 class _FrameCommand:
     snapshot: RecordingFrameSnapshot
     slot_id: int
+    final: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -185,7 +186,9 @@ class RecordingWorker:
         self.enqueue_reserved(snapshot, slot_id)
         return True
 
-    def reserve_frame(self) -> int | None:
+    def reserve_frame(
+        self, *, wait_timeout: float | None = None
+    ) -> int | None:
         """Reserve one bounded queue slot before building a large snapshot."""
         self._refresh_state()
         self.raise_if_failed()
@@ -193,8 +196,11 @@ class RecordingWorker:
             if self._state != "recording":
                 return None
         try:
-            return self._free_frame_slots.get_nowait()
+            if wait_timeout is None:
+                return self._free_frame_slots.get_nowait()
+            return self._free_frame_slots.get(timeout=wait_timeout)
         except queue.Empty:
+            self.raise_if_failed()
             self._statistics.record_queue_drop()
             return None
 
@@ -202,6 +208,8 @@ class RecordingWorker:
         self,
         snapshot: RecordingFrameSnapshot,
         slot_id: int,
+        *,
+        final: bool = False,
     ) -> None:
         """Enqueue a completed snapshot using an earlier reservation."""
         with self._state_lock:
@@ -211,7 +219,9 @@ class RecordingWorker:
             depth,
             snapshot.build_duration_ms,
         )
-        self._commands.put(_FrameCommand(snapshot=snapshot, slot_id=slot_id))
+        self._commands.put(
+            _FrameCommand(snapshot=snapshot, slot_id=slot_id, final=final)
+        )
 
     def cancel_reservation(self, slot_id: int) -> None:
         """Release a slot when snapshot construction cannot complete."""
@@ -367,6 +377,7 @@ class RecordingWorker:
                             manager.record_step(
                                 observation,
                                 command.snapshot.timestamp,
+                                final=command.final,
                             )
                         self._statistics.record_written(
                             (time.perf_counter() - started) * 1000.0

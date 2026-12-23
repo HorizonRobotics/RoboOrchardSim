@@ -12,14 +12,94 @@ from robo_orchard_sim.task_components.validators.base import (
     GripperRange,
     Validator,
 )
+from robo_orchard_sim.task_components.validators.contact_binding import (
+    gripper_contact_sensors,
+)
 from robo_orchard_sim.task_components.validators.context import (
     ValidatorContext,
     ValidatorRobotContext,
 )
 from robo_orchard_sim.task_components.validators.physical_entity import (
+    SceneBodyKey,
     resolve_rigid_body_prim_path,
 )
 from robo_orchard_sim.task_components.validators.role_scope import RoleScope
+
+
+@pytest.fixture
+def articulation_env():
+    from robo_orchard_sim.asset_manager.metadata import JointOperationMeta
+
+    joint = JointOperationMeta.model_validate(
+        {
+            "joint_name": "upper_joint",
+            "semantic_name": "upper drawer",
+            "outcome_link": "upper_body",
+            "operations": {
+                "open": {
+                    "interaction_link": "upper_handle",
+                    "initial_joint_position": 0.0,
+                    "target_joint_fraction": 1.0,
+                },
+            },
+        }
+    )
+    body_names = ["base", "upper_handle", "upper_body"]
+    asset = types.SimpleNamespace(
+        cfg=types.SimpleNamespace(joint_operations=(joint,)),
+        find_bodies=lambda name: (
+            ([body_names.index(name)], [name])
+            if name in body_names
+            else ([], [])
+        ),
+    )
+    return types.SimpleNamespace(scene={"objects/drawer": asset})
+
+
+def test_outcome_body_part_without_operation_returns_drawer_body(
+    articulation_env,
+):
+    from robo_orchard_sim.task_components.role_registry import TargetRef
+    from robo_orchard_sim.task_components.validators.physical_entity import (
+        resolve_bound_outcome_body,
+    )
+
+    assert resolve_bound_outcome_body(
+        articulation_env, TargetRef("objects/drawer", "upper drawer")
+    ) == SceneBodyKey("objects/drawer", "upper_body")
+
+
+@pytest.mark.parametrize("semantic", [None, "missing"])
+def test_outcome_body_missing_part_raises_target_error(
+    articulation_env, semantic
+):
+    from robo_orchard_sim.task_components.role_registry import TargetRef
+    from robo_orchard_sim.task_components.validators.physical_entity import (
+        resolve_bound_outcome_body,
+    )
+
+    with pytest.raises(ValueError, match="objects/drawer"):
+        resolve_bound_outcome_body(
+            articulation_env, TargetRef("objects/drawer", semantic)
+        )
+
+
+def test_outcome_body_missing_physical_body_raises_value_error(
+    articulation_env,
+):
+    from robo_orchard_sim.task_components.role_registry import TargetRef
+    from robo_orchard_sim.task_components.validators.physical_entity import (
+        resolve_bound_outcome_body,
+    )
+
+    articulation_env.scene["objects/drawer"].find_bodies = lambda name: (
+        [],
+        [],
+    )
+    with pytest.raises(ValueError, match="upper_body"):
+        resolve_bound_outcome_body(
+            articulation_env, TargetRef("objects/drawer", "upper drawer")
+        )
 
 
 class _DummyObjectData:
@@ -309,6 +389,49 @@ def test_lift_checker_uses_per_env_init_height():
         ]
         is False
     )
+
+
+@pytest.mark.parametrize(
+    "receiver",
+    [
+        SceneBodyKey("objects/oven", "oven_3", "tray"),
+        SceneBodyKey(
+            "objects/desktop_drawer", "desktop_drawer_2", "top_drawer"
+        ),
+        "objects/basket",
+    ],
+    ids=("oven-tray", "top-drawer", "rigid-basket"),
+)
+def test_lift_checker_with_pick_role_reports_only_pick_candidates(receiver):
+    checkers = importlib.import_module(
+        "robo_orchard_sim.task_components.validators.checkers"
+    )
+    scope = RoleScope.from_role_members(
+        {"pick": ("objects/cube", "objects/mug"), "place": (receiver,)}
+    )
+    context = ValidatorContext(robot=None, role_registry=RoleRegistry())
+    initial_env = _DummyEnv(
+        scene={
+            name: _DummyObject([(0.0, 0.0, 0.50)], [0.50])
+            for name in scope.entities_for_role("pick")
+        }
+    )
+    context.capture_init_states(initial_env, ["objects/cube", "objects/mug"])
+    env = _DummyEnv(
+        scene={
+            "objects/cube": _DummyObject([(0.0, 0.0, 0.54)], [0.50]),
+            "objects/mug": _DummyObject([(0.0, 0.0, 0.52)], [0.50]),
+        }
+    )
+
+    metrics = checkers.LiftChecker(threshold=0.03, role_id="pick").evaluate(
+        env, context, scope
+    )
+
+    assert metrics.unary["lifted"] == {
+        "objects/cube": True,
+        "objects/mug": False,
+    }
 
 
 def test_lift_checker_missing_init_state_raises_runtime_error():
@@ -659,3 +782,26 @@ def test_validator_reports_current_and_cumulative_criteria():
     assert first.metrics["criteria_reached"]["criterion"] is True
     assert second.metrics["criteria_met_now"]["criterion"] is False
     assert second.metrics["criteria_reached"]["criterion"] is True
+
+
+@pytest.mark.parametrize(
+    "bodies",
+    [
+        ("left",),
+        ((), ("right",)),
+        (("",), ("right",)),
+        (("left", "left"), ("right",)),
+        (("shared",), ("shared",)),
+    ],
+    ids=["missing-side", "empty-side", "empty-body", "duplicate", "shared"],
+)
+def test_gripper_contact_sensors_invalid_sides_raises_value_error(bodies):
+    context = ValidatorContext(
+        robot=ValidatorRobotContext(
+            robot_name="robots/panda", gripper_body_groups=(bodies,)
+        ),
+        role_registry=RoleRegistry(),
+    )
+
+    with pytest.raises(ValueError):
+        gripper_contact_sensors(context)

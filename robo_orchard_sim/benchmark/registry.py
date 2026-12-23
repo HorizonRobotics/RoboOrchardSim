@@ -37,26 +37,30 @@ if TYPE_CHECKING:
 
 def _bootstrap_task_definitions() -> None:
     """User should register task definitions in this function."""
+    from robo_orchard_sim.benchmark.composite import definition as _composite
     from robo_orchard_sim.benchmark.manipulation import (
         affordance as _affordance,
         close as _close,
+        exclusion as _exclusion,
         joint_direction as _joint_direction,
         open as _open,
         place_a2b as _place_a2b,
         semantic_pick as _pick,
-        spatial_pick as _spatial_pick,
+        sorting as _sorting,
         spatial_relation as _spatial_relation,
         stack_cubes as _stack_cubes,
     )
 
     del (
+        _composite,
         _affordance,
         _close,
+        _exclusion,
         _joint_direction,
         _open,
         _pick,
         _place_a2b,
-        _spatial_pick,
+        _sorting,
         _spatial_relation,
         _stack_cubes,
     )

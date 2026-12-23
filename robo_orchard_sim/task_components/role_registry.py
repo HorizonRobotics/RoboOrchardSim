@@ -46,10 +46,16 @@ class TargetRef:
     scene_name: str
     semantic_name: str | None = None
     operation: ArticulatedOperation | None = None
+    placement_region: str | None = None
 
     def __post_init__(self) -> None:
         if not self.scene_name:
             raise ValueError("scene_name must be non-empty.")
+        if (
+            self.placement_region is not None
+            and not self.placement_region.strip()
+        ):
+            raise ValueError("placement_region must be non-empty when set.")
         if self.semantic_name is not None and not self.semantic_name:
             raise ValueError(
                 f"semantic_name must be non-empty when set; use None to "

@@ -26,6 +26,9 @@ from typing import Any, Literal
 from pydantic import Field, field_validator, model_validator
 from robo_orchard_core.utils.config import Config
 
+from robo_orchard_sim.asset_manager.metadata.placement_regions import (
+    PlacementRegionMeta,
+)
 from robo_orchard_sim.contracts.articulated_operation import (
     ArticulatedOperation,
 )
@@ -44,6 +47,22 @@ class ArticulationRootMeta(Config):
 
 class ArticulationOperationMeta(Config):
     """Asset-specific state for one semantic joint operation."""
+
+    placement_regions: tuple[str, ...] = ()
+
+    @field_validator("placement_regions")
+    @classmethod
+    def validate_placement_regions(
+        cls, value: tuple[str, ...]
+    ) -> tuple[str, ...]:
+        """Require unique non-blank placement region references."""
+        if any(not name.strip() for name in value) or len(set(value)) != len(
+            value
+        ):
+            raise ValueError(
+                "Placement region references must be unique and non-empty"
+            )
+        return value
 
     interaction_link: str | None = None
     interaction_links: tuple[str, ...] | None = None
@@ -221,6 +240,21 @@ class ArticulationMetadata(Config):
     uuid: str | None = None
     root: ArticulationRootMeta = Field(default_factory=ArticulationRootMeta)
     joints: tuple[JointOperationMeta, ...]
+    placement_regions: tuple[PlacementRegionMeta, ...] = ()
+
+    @model_validator(mode="after")
+    def validate_placement_references(self) -> "ArticulationMetadata":
+        """Require unique regions and resolve all operation references."""
+        names = [region.name for region in self.placement_regions]
+        if len(names) != len(set(names)):
+            raise ValueError("Duplicate placement region name")
+        for joint in self.joints:
+            for operation in joint.operations.values():
+                if not set(operation.placement_regions).issubset(names):
+                    raise ValueError(
+                        "Operation references unknown placement regions"
+                    )
+        return self
 
     @model_validator(mode="after")
     def validate_unique_joint_names(self) -> "ArticulationMetadata":
@@ -279,7 +313,12 @@ def load_articulation_metadata(
     if not isinstance(articulation, dict):
         raise ValueError(f"{context} is missing an 'articulation' object")
     try:
-        metadata = ArticulationMetadata.model_validate(articulation)
+        metadata = ArticulationMetadata.model_validate(
+            {
+                **articulation,
+                "placement_regions": raw.get("placement_regions", ()),
+            }
+        )
         if isinstance(metadata_uuid, str):
             metadata = metadata.model_copy(update={"uuid": metadata_uuid})
         return metadata

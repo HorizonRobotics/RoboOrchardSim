@@ -53,21 +53,27 @@ PANDA_DROID_EXT2_CAMERA_CFG = ZED_DROID_EXT2_CFG.copy()
 PANDA_DROID_EXT2_CAMERA_CFG.prim_path = (
     "{ENV_REGEX_NS}/panda_droid/panda_link0/droid_ext2_camera"
 )
+# PANDA_DROID_EXT2_CAMERA_CFG.offset = CameraOffset(
+#     xyz=(
+#         0.2596757315060087,
+#         -0.36626259649963777,
+#         0.24849304837972613,
+#     ),
+#     quat=(
+#         0.6031385253978158,
+#         -0.7167807299976015,
+#         0.2673321033144963,
+#         -0.2257938237031771,
+#     ),
+# )
 PANDA_DROID_EXT2_CAMERA_CFG.offset = CameraOffset(
-    xyz=(
-        0.2596757315060087,
-        -0.36626259649963777,
-        0.24849304837972613,
-    ),
-    quat=(
-        0.6031385253978158,
-        -0.7167807299976015,
-        0.2673321033144963,
-        -0.2257938237031771,
-    ),
+    xyz=(0.05, -0.57, 0.66),
+    quat=(-0.399060, 0.805121, -0.393059, 0.195029),
+    convention="ros",
 )
 
 PANDA_DROID_WRIST_CAMERA_CFG = ZED_DROID_WRIST_CFG.copy()
+PANDA_DROID_WRIST_CAMERA_CFG.mount_type = "wrist"
 PANDA_DROID_WRIST_CAMERA_CFG.prim_path = (
     "{ENV_REGEX_NS}/panda_droid/base_link/droid_wrist_camera"
 )

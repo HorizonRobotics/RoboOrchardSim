@@ -15,10 +15,12 @@
 # permissions and limitations under the License.
 from __future__ import annotations
 from dataclasses import dataclass
-from typing import Generic, Iterable, TypeVar
+from typing import TYPE_CHECKING, Generic, Iterable, TypeVar
 
 from google.protobuf.timestamp import Timestamp
-from mcap_protobuf.writer import Writer
+
+if TYPE_CHECKING:
+    from mcap_protobuf.writer import Writer
 
 MessageType = TypeVar("MessageType")
 

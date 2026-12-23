@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any
 from robo_orchard_sim.asset_manager.metadata import (
     ArticulationOperationMeta,
     JointOperationMeta,
+    PlacementRegionMeta,
     get_joint,
     get_operation,
 )
@@ -62,10 +63,13 @@ class SceneBodyKey:
 
     scene_name: str
     body_name: str
+    placement_region: str | None = None
 
     def __post_init__(self) -> None:
         _require_non_empty(self.scene_name, "scene_name")
         _require_non_empty(self.body_name, "body_name")
+        if self.placement_region is not None:
+            _require_non_empty(self.placement_region, "placement_region")
 
 
 SceneEntityKey = str | SceneBodyKey | SceneJointKey
@@ -177,6 +181,20 @@ def iter_articulation_joints(
             )
 
 
+def resolve_joint_id(articulation: Any, key: SceneJointKey) -> int:
+    """Resolve an explicit physical joint without requiring metadata."""
+    joint_ids, joint_names = articulation.find_joints(
+        re.escape(key.joint_name)
+    )
+    return _exact_component_id(
+        expected_name=key.joint_name,
+        matched_ids=joint_ids,
+        matched_names=joint_names,
+        component_kind="joint",
+        scene_name=key.scene_name,
+    )
+
+
 def iter_articulation_bodies(
     env: Any,
     scope: "RoleScope",
@@ -200,6 +218,13 @@ def iter_articulation_bodies(
                     for body_name in operation.effective_interaction_links
                 ),
             )
+        )
+        try:
+            region_anchors = articulation.cfg.placement_regions
+        except AttributeError:
+            region_anchors = ()
+        body_names.update(
+            (region.anchor_link, None) for region in region_anchors
         )
         for body_name in body_names:
             body_ids, matched_names = articulation.find_bodies(body_name)
@@ -250,6 +275,112 @@ def resolve_bound_operation(
         ),
         operation=operation,
     )
+
+
+def resolve_bound_outcome_body(env: Any, target: TargetRef) -> SceneBodyKey:
+    """Resolve a semantic part to its live outcome body, without an action."""
+    if target.semantic_name is None:
+        raise ValueError(
+            f"Target {target} requires semantic_name for an outcome body"
+        )
+    asset = env.scene[target.scene_name]
+    try:
+        joint = get_joint(asset.cfg.joint_operations, target.semantic_name)
+    except (AttributeError, KeyError) as error:
+        raise ValueError(
+            f"Cannot resolve outcome body for {target}: {error}"
+        ) from error
+    key = SceneBodyKey(target.scene_name, joint.outcome_link)
+    resolve_body_id(env, key)
+    return key
+
+
+def placement_body_keys(
+    asset: Any, target: TargetRef
+) -> tuple[SceneBodyKey, ...]:
+    """Resolve all eligible placement regions, or one explicitly selected."""
+    try:
+        regions = asset.placement_regions
+    except AttributeError:
+        regions = ()
+    if target.semantic_name is None:
+        names = [region.name for region in regions]
+    else:
+        joint = get_joint(asset.joint_operations, target.semantic_name)
+        operations = (
+            (get_operation((joint,), target.semantic_name, target.operation),)
+            if target.operation is not None
+            else tuple(joint.operations.values())
+        )
+        names = list(
+            dict.fromkeys(
+                name
+                for operation in operations
+                for name in operation.placement_regions
+            )
+        )
+        if not names and not regions and target.placement_region is None:
+            return (SceneBodyKey(target.scene_name, joint.outcome_link),)
+    if target.placement_region is not None:
+        if target.placement_region not in names:
+            raise ValueError(
+                f"Placement region {target.placement_region!r} "
+                f"is not bound to {target}"
+            )
+        names = [target.placement_region]
+    if not names:
+        raise ValueError(f"Placement target {target} has no placement regions")
+    regions_by_name = {region.name: region for region in regions}
+    missing = set(names).difference(regions_by_name)
+    if missing:
+        raise ValueError(f"Missing placement region definitions: {missing}")
+    return tuple(
+        SceneBodyKey(
+            target.scene_name, regions_by_name[name].anchor_link, name
+        )
+        for name in names
+    )
+
+
+def placement_body_key(asset: Any, target: TargetRef) -> SceneBodyKey:
+    """Resolve a placement target requiring exactly one receiver region."""
+    keys = placement_body_keys(asset, target)
+    if len(keys) != 1:
+        raise ValueError(
+            f"Placement target {target} requires placement_region; "
+            f"available: {[key.placement_region for key in keys]}"
+        )
+    return keys[0]
+
+
+def resolve_bound_placement_body(env: Any, target: TargetRef) -> SceneBodyKey:
+    """Resolve the selected placement anchor on the live articulation."""
+    key = placement_body_key(env.scene[target.scene_name].cfg, target)
+    resolve_body_id(env, key)
+    return key
+
+
+def resolve_bound_placement_bodies(
+    env: Any, target: TargetRef
+) -> tuple[SceneBodyKey, ...]:
+    """Resolve every eligible placement anchor on the live articulation."""
+    keys = placement_body_keys(env.scene[target.scene_name].cfg, target)
+    for key in keys:
+        resolve_body_id(env, key)
+    return keys
+
+
+def resolve_placement_region(
+    env: Any, key: SceneBodyKey
+) -> PlacementRegionMeta:
+    """Read the selected region and ensure it belongs to this anchor."""
+    for region in env.scene[key.scene_name].cfg.placement_regions:
+        if (
+            region.name == key.placement_region
+            and region.anchor_link == key.body_name
+        ):
+            return region
+    raise ValueError(f"Missing placement region for {key}")
 
 
 def resolve_env_prim_path(scene_asset: Any, env_idx: int) -> str:
@@ -381,16 +512,21 @@ class CollisionBodyBounds:
     def __init__(self) -> None:
         self._bounds: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
 
-    def distances(
-        self, env, body: SceneBodyKey, points_w: torch.Tensor, env_idx: int = 0
-    ) -> torch.Tensor:
-        """Return distances in meters from world points to the local box."""
+    def local_bounds(
+        self, env, body: SceneEntityKey, env_idx: int = 0
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return scaled collider bounds in the live body's local frame."""
         import torch
         from pxr import Gf, Usd, UsdGeom, UsdPhysics
 
         stage = env.sim.stage
-        path = entity_prim_path(env, body, env_idx)
-        key = (stage, path, points_w.device, points_w.dtype)
+        path = (
+            resolve_rigid_body_prim_path(env.scene[body], env_idx)
+            if isinstance(body, str)
+            else entity_prim_path(env, body, env_idx)
+        )
+        position = entity_position(env, body, env_idx)
+        key = (stage, path, position.device, position.dtype)
         if key not in self._bounds:
             prim = stage.GetPrimAtPath(path)
             if not prim:
@@ -431,12 +567,49 @@ class CollisionBodyBounds:
                 upper.append([max(x, y) for x, y in zip(a, b, strict=True)])
             if not lower:
                 raise ValueError(f"No enabled collision bounds for '{path}'.")
-            lo = points_w.new_tensor(lower).amin(dim=0)
-            hi = points_w.new_tensor(upper).amax(dim=0)
+            lo = position.new_tensor(lower).amin(dim=0)
+            hi = position.new_tensor(upper).amax(dim=0)
             if not torch.isfinite(torch.stack((lo, hi))).all():
                 raise ValueError(f"Non-finite collision bounds for '{path}'.")
             self._bounds[key] = lo, hi
-        lo, hi = self._bounds[key]
+        return self._bounds[key]
+
+    def bounds_in_frame(
+        self,
+        env,
+        body: SceneEntityKey,
+        frame: SceneEntityKey,
+        env_idx: int = 0,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Project the body's eight box corners into another live frame."""
+        import torch
+        from isaaclab.utils.math import quat_apply, quat_apply_inverse
+
+        lower, upper = self.local_bounds(env, body, env_idx)
+        corners = torch.cartesian_prod(
+            *(torch.stack((lower[index], upper[index])) for index in range(3))
+        )
+        corners_w = quat_apply(
+            entity_quaternion(env, body, env_idx).expand(8, -1), corners
+        ) + entity_position(env, body, env_idx)
+        corners_local = quat_apply_inverse(
+            entity_quaternion(env, frame, env_idx).expand(8, -1),
+            corners_w - entity_position(env, frame, env_idx),
+        )
+        return corners_local.amin(dim=0), corners_local.amax(dim=0)
+
+    def distances(
+        self,
+        env,
+        body: SceneEntityKey,
+        points_w: torch.Tensor,
+        env_idx: int = 0,
+    ) -> torch.Tensor:
+        """Return distances in meters from world points to the local box."""
+        import torch
+
+        lower, upper = self.local_bounds(env, body, env_idx)
+        lo, hi = lower.to(points_w), upper.to(points_w)
         delta = points_w - entity_position(env, body, env_idx)
         quat = entity_quaternion(env, body, env_idx)
         # Inverse rotation, quaternion order wxyz.
@@ -468,7 +641,9 @@ __all__ = [
     "iter_articulation_joints",
     "resolve_body_id",
     "resolve_bound_operation",
+    "resolve_bound_outcome_body",
     "resolve_env_prim_path",
+    "resolve_joint_id",
     "resolve_rigid_body_prim_path",
     "scene_name_of",
 ]

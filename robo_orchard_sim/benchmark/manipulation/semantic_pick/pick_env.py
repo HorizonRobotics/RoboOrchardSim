@@ -17,8 +17,9 @@
 """Shared env/task definitions for pick task variants."""
 
 from __future__ import annotations
+from copy import deepcopy
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from robo_orchard_sim.benchmark.base import TaskDefinition
 from robo_orchard_sim.benchmark.manipulation.semantic_pick import (
@@ -30,6 +31,7 @@ if TYPE_CHECKING:
     from robo_orchard_sim.asset_manager.resolver.asset_resolver import (
         AssetResolver,
     )
+    from robo_orchard_sim.benchmark.base import TaskDefinitionConfig
     from robo_orchard_sim.orchard_env.orchard_env import OrchardEnv
     from robo_orchard_sim.task_components.role_registry import RoleRegistry
     from robo_orchard_sim.task_components.trajs_gen.base_executor import (
@@ -41,7 +43,7 @@ _CONFIG_DIR = _DIR / "configs"
 
 
 class PickTaskDefinitionBase(TaskDefinition):
-    """Shared definition logic for resolver-backed pick tasks."""
+    """Shared definition logic for sampled and fixed-scene pick tasks."""
 
     @staticmethod
     def _apply_light_reset_scene_overrides(
@@ -104,6 +106,63 @@ class PickTaskDefinitionBase(TaskDefinition):
         )
 
     @classmethod
+    def _build_fixed_scene_task(
+        cls,
+        *,
+        cfg: TaskDefinitionConfig,
+        task_params: dict[str, Any],
+        resolver: AssetResolver,
+        config_path: str | None,
+    ) -> OrchardEnv:
+        from robo_orchard_sim.orchard_env.orchard_env import OrchardEnv
+        from robo_orchard_sim.orchard_env.task_templates.pick_task import (
+            PickTask,
+            PickTaskParams,
+        )
+        from robo_orchard_sim.task_components.instructions.base import (
+            LiteralInstruction,
+        )
+
+        if cfg.scene is None or cfg.scene.type != "generated_usd":
+            raise ValueError(
+                "role_bindings requires scene.type: generated_usd"
+            )
+        if "instruction" in cfg.model_fields_set:
+            raise ValueError(
+                "role_bindings does not accept top-level instruction"
+            )
+        instruction = task_params.pop("instruction", None)
+        if not isinstance(instruction, str) or not instruction.strip():
+            raise ValueError(
+                "task.params.instruction must be a non-empty string"
+            )
+        bindings = cls._parse_fixed_scene_bindings(
+            task_params.pop("role_bindings"), ("pick",)
+        )
+        if unsupported := task_params.keys() - {
+            "camera_reset",
+            "reach_dwell_steps",
+        }:
+            raise ValueError(
+                f"Unsupported fixed-scene task.params: {sorted(unsupported)}"
+            )
+        params = PickTaskParams(**task_params)
+        scene = cls._build_generated_usd_scene(
+            cfg.scene, registry=resolver.registry, config_path=config_path
+        )
+        assets = cls._fixed_rigid_role_assets(scene, bindings)
+        return OrchardEnv(
+            scene=scene,
+            embodiment=cls.resolve_embodiment(config_path=config_path),
+            task=PickTask(
+                assets=assets,
+                params=params,
+                instruction=LiteralInstruction(instruction),
+                scene_owned_assets=True,
+            ),
+        )
+
+    @classmethod
     def build(
         cls,
         resolver: "AssetResolver | None" = None,
@@ -123,28 +182,74 @@ class PickTaskDefinitionBase(TaskDefinition):
                 "resolver=..."
             )
 
+        cfg = cls._load_config(config_path=config_path)
+        task_params = {} if cfg.task is None else dict(cfg.task.params)
+        if "role_bindings" in task_params:
+            if "asset_configs" in cfg.model_fields_set:
+                raise ValueError(
+                    "Declare exactly one of task.params.role_bindings "
+                    "or asset_configs"
+                )
+            return cls._build_fixed_scene_task(
+                cfg=cfg,
+                task_params=task_params,
+                resolver=resolver,
+                config_path=config_path,
+            )
+        if cfg.scene is not None and cfg.scene.type == "generated_usd":
+            raise ValueError(
+                "generated_usd requires role_bindings, not asset_configs"
+            )
+        if "instruction" in task_params:
+            raise ValueError("task.params.instruction requires role_bindings")
+
         asset_configs = cls.resolve_asset_configs(config_path=config_path)
-        if asset_configs is None:
+        if not asset_configs:
             raise ValueError(
                 f"{cls.__name__} needs asset_configs in the task YAML "
                 f"at {config_path or cls.config_path}."
             )
 
-        resolved = resolver.resolve(asset_configs)
-        task_assets = TaskAssets.from_resolved(resolved)
-        task_params = PickTaskParams(
+        params = PickTaskParams(
             **cls.resolve_task_params(config_path=config_path)
         )
+        instruction = cls.resolve_instruction(config_path=config_path)
+        attr_name = None if instruction is None else instruction.attribute_name
+        if attr_name == "color":
+            # Apply before NOT splits so every sampled role inherits the
+            # restriction. Clones inherit their source asset's color.
+            asset_configs = deepcopy(asset_configs)
+            for entry in asset_configs.values():
+                if "same_as" not in entry and "usd_path" not in entry:
+                    entry["filter"] = {
+                        **(entry.get("filter") or {}),
+                        "single_color": True,
+                    }
+        logic_mode = getattr(params, "logic_mode", None)
+        if logic_mode is not None:
+            from robo_orchard_sim.task_components.logic_mode import (
+                rewrite_asset_configs_for_logic_mode,
+            )
+
+            asset_configs = rewrite_asset_configs_for_logic_mode(
+                asset_configs,
+                logic_mode=logic_mode,
+                scope_type="color" if attr_name == "color" else "category",
+                distractor_key="distractors",
+                anchor_role="pick",
+            )
+        resolved = resolver.resolve(asset_configs)
+        task_assets = TaskAssets.from_resolved(resolved)
         scene = cls.resolve_scene(config_path=config_path)
-        cls._apply_light_reset_scene_overrides(scene, task_params)
+        cls._apply_light_reset_scene_overrides(scene, params)
 
         return OrchardEnv(
             scene=scene,
             embodiment=cls.resolve_embodiment(config_path=config_path),
             task=PickTask(
                 assets=task_assets,
-                params=task_params,
-                instruction=cls.resolve_instruction(config_path=config_path),
+                params=params,
+                instruction=instruction,
             ),
         )
 

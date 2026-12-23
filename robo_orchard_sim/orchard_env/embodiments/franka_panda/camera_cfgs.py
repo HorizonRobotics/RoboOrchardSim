@@ -114,6 +114,7 @@ FRANKA_PANDA_DROID_EXT2_CAMERA_CFG.offset = CameraOffset(
 )
 
 FRANKA_PANDA_DROID_WRIST_CAMERA_CFG = ZED_DROID_WRIST_CFG.copy()
+FRANKA_PANDA_DROID_WRIST_CAMERA_CFG.mount_type = "wrist"
 FRANKA_PANDA_DROID_WRIST_CAMERA_CFG.prim_path = (
     "{ENV_REGEX_NS}/franka_panda/panda_hand/wrist_camera"
 )

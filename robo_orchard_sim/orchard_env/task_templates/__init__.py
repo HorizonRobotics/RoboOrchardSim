@@ -14,33 +14,31 @@
 # implied. See the License for the specific language governing
 # permissions and limitations under the License.
 
-from robo_orchard_sim.orchard_env.task_templates.articulated import (  # noqa: F401
-    AffordanceTask,
-    AffordanceTaskParams,
-    JointCloseTask,
-    JointDirectionTask,
-    JointDirectionTaskParams,
-    JointOpenTask,
-    JointOperationTask,
-    JointOperationTaskParams,
-)
-from robo_orchard_sim.orchard_env.task_templates.layout_task import (  # noqa: F401
-    LayoutSceneRef,
-    LayoutTask,
-)
-from robo_orchard_sim.orchard_env.task_templates.pick_task import (  # noqa: F401
-    PickTask,
-)
-from robo_orchard_sim.orchard_env.task_templates.place_a2b_task import (  # noqa: F401
-    PlaceA2BTask,
-)
-from robo_orchard_sim.orchard_env.task_templates.stack_cubes_task import (  # noqa: F401
-    StackCubesTask,
-    StackCubesTaskParams,
-)
-from robo_orchard_sim.orchard_env.task_templates.task_base import (  # noqa: F401
-    TaskBase,
-)
+"""Task templates exposed without eagerly importing the simulator."""
+
+from importlib import import_module
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from robo_orchard_sim.orchard_env.task_templates.articulated import (
+        AffordanceTask,
+        AffordanceTaskParams,
+        JointCloseTask,
+        JointDirectionTask,
+        JointDirectionTaskParams,
+        JointOpenTask,
+        JointOperationTask,
+        JointOperationTaskParams,
+    )
+    from robo_orchard_sim.orchard_env.task_templates.pick_task import PickTask
+    from robo_orchard_sim.orchard_env.task_templates.place_a2b_task import (
+        PlaceA2BTask,
+    )
+    from robo_orchard_sim.orchard_env.task_templates.stack_cubes_task import (
+        StackCubesTask,
+        StackCubesTaskParams,
+    )
+    from robo_orchard_sim.orchard_env.task_templates.task_base import TaskBase
 
 __all__ = [
     "AffordanceTask",
@@ -51,11 +49,35 @@ __all__ = [
     "JointOpenTask",
     "JointOperationTask",
     "JointOperationTaskParams",
-    "LayoutSceneRef",
-    "LayoutTask",
     "TaskBase",
     "PickTask",
     "PlaceA2BTask",
     "StackCubesTask",
     "StackCubesTaskParams",
 ]
+
+_PUBLIC_MODULES = {
+    "AffordanceTask": "articulated",
+    "AffordanceTaskParams": "articulated",
+    "JointCloseTask": "articulated",
+    "JointDirectionTask": "articulated",
+    "JointDirectionTaskParams": "articulated",
+    "JointOpenTask": "articulated",
+    "JointOperationTask": "articulated",
+    "JointOperationTaskParams": "articulated",
+    "TaskBase": "task_base",
+    "PickTask": "pick_task",
+    "PlaceA2BTask": "place_a2b_task",
+    "StackCubesTask": "stack_cubes_task",
+    "StackCubesTaskParams": "stack_cubes_task",
+}
+
+
+def __getattr__(name: str) -> Any:
+    """Resolve existing public task names on first use."""
+    if name not in _PUBLIC_MODULES:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module = import_module(f"{__name__}.{_PUBLIC_MODULES[name]}")
+    value = vars(module)[name]
+    globals()[name] = value
+    return value

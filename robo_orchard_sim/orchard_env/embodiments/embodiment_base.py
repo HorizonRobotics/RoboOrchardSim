@@ -44,6 +44,7 @@ from robo_orchard_sim.orchard_env.embodiments.embodiment_profile import (
 from robo_orchard_sim.task_components.validators.contact_binding import (
     GRIPPER_CONTACT_NAMESPACE,
     GRIPPER_CONTACT_SENSOR_PREFIX,
+    gripper_body_sides,
 )
 
 ArticulationJointActionTermCfg = _joint_base.ArticulationJointActionTermCfg
@@ -146,9 +147,11 @@ class EmbodimentBase:
         """Return robot metadata keyed by manipulator name."""
         return {}
 
-    def gripper_body_groups(self) -> tuple[tuple[str, ...], ...]:
+    def gripper_body_groups(
+        self,
+    ) -> tuple[tuple[str | tuple[str, ...], ...], ...]:
         """Return unique per-manipulator finger-body groups."""
-        groups: list[tuple[str, ...]] = []
+        groups: list[tuple[str | tuple[str, ...], ...]] = []
         for robot_info in self.get_robot_info_cfgs().values():
             profile = robot_info.manipulator_profile
             if (
@@ -160,7 +163,7 @@ class EmbodimentBase:
         return tuple(groups)
 
     def build_gripper_contact_assets(self) -> GroupAssetCfg | None:
-        """Build one filtered contact sensor for each configured finger."""
+        """Build one filtered contact sensor per configured gripper body."""
         from robo_orchard_sim.ext.models.sensors.contact_sensor import (
             ContactSensorCfg,
         )
@@ -170,13 +173,9 @@ class EmbodimentBase:
             return None
         sensors = {}
         for manipulator_idx, body_group in enumerate(groups):
-            if len(body_group) != 2:
-                raise ValueError(
-                    "Opposing contact needs exactly two gripper bodies per "
-                    f"manipulator, got {list(body_group)}."
-                )
-            for finger_idx, body_name in enumerate(body_group):
-                other_body_name = body_group[1 - finger_idx]
+            left, right = gripper_body_sides(body_group)
+            for finger_idx, body_name in enumerate(left + right):
+                other_bodies = right if finger_idx < len(left) else left
                 sensor_name = (
                     f"{GRIPPER_CONTACT_SENSOR_PREFIX}"
                     f"{manipulator_idx}_{finger_idx}"
@@ -186,6 +185,7 @@ class EmbodimentBase:
                     prim_path=("{ENV_REGEX_NS}/" + f"{self.name}/{body_name}"),
                     filter_prim_paths_expr=[
                         "{ENV_REGEX_NS}/" + f"{self.name}/{other_body_name}"
+                        for other_body_name in other_bodies
                     ],
                 )
         return GroupAssetCfg(**sensors)

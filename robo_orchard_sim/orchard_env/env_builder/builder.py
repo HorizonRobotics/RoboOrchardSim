@@ -41,12 +41,15 @@ from robo_orchard_sim.ext.envs.managers.record import (
 from robo_orchard_sim.ext.envs.managers.record.mcap import McapImageTermCfg
 from robo_orchard_sim.ext.models.assets.asset_cfg import GroupAssetCfg
 from robo_orchard_sim.ext.models.scenes.asset_scene import AssetSceneCfg
+from robo_orchard_sim.ext.models.sensors.camera import CameraCfg
+from robo_orchard_sim.orchard_env.camera_mode import CameraMode
 from robo_orchard_sim.orchard_env.embodiments.embodiment_base import (
     EmbodimentBase,
 )
-from robo_orchard_sim.orchard_env.layout.builder import LayoutBuilder
 from robo_orchard_sim.orchard_env.scene.scene_base import SceneBase
-from robo_orchard_sim.orchard_env.task_templates.task_base import TaskBase
+from robo_orchard_sim.orchard_env.task_templates.config_provider import (
+    TaskConfigProvider,
+)
 
 
 class EnvBuilder:
@@ -56,23 +59,29 @@ class EnvBuilder:
         self,
         scene: SceneBase,
         embodiment: EmbodimentBase,
-        task: TaskBase,
-        layout_builder: LayoutBuilder | None = None,
+        task: TaskConfigProvider,
+        *,
         record_file_path: str = "logs/records",
         record_controller: RecordControllerCfg | None = None,
+        record_image_fps: float = 30.0,
+        record_data_fps: float = 30.0,
+        camera_mode: CameraMode = "native",
     ):
         self.scene = scene
         self.embodiment = embodiment
         self.task = task
-        self.layout_builder = layout_builder
         self.record_file_path = record_file_path
         self.record_controller = record_controller or NoOpRecordControllerCfg()
+        self.record_image_fps = record_image_fps
+        self.record_data_fps = record_data_fps
+        self.camera_mode = camera_mode
 
     def build(self) -> IsaacManagerBasedEnvCfg:
         """Build the final ``IsaacManagerBasedEnvCfg``."""
         scene_cfg = AssetSceneCfg(
             num_envs=self._get_num_envs(),
             env_spacing=self._get_env_spacing(),
+            usd_source=self.scene.get_usd_source(),
             assets=self._merge_assets(
                 self.scene.get_assets_cfg(),
                 self.embodiment.get_assets_cfg(),
@@ -97,13 +106,10 @@ class EnvBuilder:
             self.embodiment.get_action_cfg(),
             self.task.get_action_cfg(),
         )
-        task_event_cfg = self.task.get_event_cfg()
-        if self.layout_builder is not None:
-            task_event_cfg = self.layout_builder.apply_to(task_event_cfg)
         env_cfg.events = self._merge_event_cfg(
             self.scene.get_event_cfg(),
             self.embodiment.get_event_cfg(),
-            task_event_cfg,
+            self.task.get_event_cfg(),
         )
         env_cfg.records = self._build_record_cfg(
             self.scene.get_record_terms(),
@@ -150,6 +156,17 @@ class EnvBuilder:
                             "Duplicate asset "
                             f"'{namespace}/{asset_name}' when merging scene "
                             "assets."
+                        )
+                    if self.camera_mode == "rgb_only" and isinstance(
+                        asset_cfg, CameraCfg
+                    ):
+                        if "rgb" not in asset_cfg.data_types:
+                            raise ValueError(
+                                "camera_mode=rgb_only requires RGB output "
+                                f"from camera {namespace}/{asset_name}"
+                            )
+                        asset_cfg = asset_cfg.model_copy(
+                            update={"data_types": ["rgb"]}
                         )
                     merged[namespace][asset_name] = asset_cfg
         return {
@@ -218,7 +235,23 @@ class EnvBuilder:
             for key, value in fragment.items():
                 if key in terms:
                     raise ValueError(f"Duplicate record term '{key}'.")
-                terms[key] = self._with_scene_fps(value)
+                terms[key] = self._with_record_fps(value)
+
+        if self.camera_mode == "rgb_only":
+            terms = {
+                key: term
+                for key, term in terms.items()
+                if not (
+                    isinstance(term, McapImageTermCfg)
+                    and (
+                        term.mode in {"depth", "color_depth"}
+                        or (
+                            term.mode == "calibration"
+                            and "depth_image" in term.topic.split("/")
+                        )
+                    )
+                )
+            }
 
         return ParallelRecordManagerCfg(
             file_path=self.record_file_path,
@@ -226,25 +259,14 @@ class EnvBuilder:
             terms=terms,
         )
 
-    def _with_scene_fps(self, cfg: RecordTermBaseCfg) -> RecordTermBaseCfg:
-        """Let the scene's clock decide every step-mode record rate.
-
-        Terms declare an fps where they are constructed, but the scene
-        owns the simulation clock, so that declaration is advisory: a
-        term left at 30 while the scene runs at 60 would silently
-        sample at a rate the simulation never runs at.
-
-        Only image generation follows the render clock. Everything
-        else -- including camera poses -- is rigid-body state that
-        updates every simulation step. Non-step modes never consult
-        fps, so they are left alone.
-        """
+    def _with_record_fps(self, cfg: RecordTermBaseCfg) -> RecordTermBaseCfg:
+        """Apply recording rates without changing simulation clocks."""
         if cfg.record_mode != "step":
             return cfg
-        fps = float(
-            self.scene.render_fps
+        fps = (
+            self.record_image_fps
             if isinstance(cfg, McapImageTermCfg)
-            else self.scene.step_fps
+            else self.record_data_fps
         )
         if fps == cfg.fps:
             return cfg

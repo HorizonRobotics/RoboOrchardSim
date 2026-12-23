@@ -390,8 +390,13 @@ def test_registry_rebuilds_when_asset_set_changes(mini_asset_root):
         .replace("apple_001", "apple_999")
     )
 
-    # auto_build_index=True (default): stale fingerprint -> rebuild -> visible.
-    reg2 = AssetRegistry(str(mini_asset_root))
+    # check_staleness=False (default): existing index is trusted without scan.
+    reg_default = AssetRegistry(str(mini_asset_root))
+    assert len(reg_default) == before
+    assert not reg_default.has("u-apple-999")
+
+    # check_staleness=True + auto_build_index=True: stale -> rebuild.
+    reg2 = AssetRegistry(str(mini_asset_root), check_staleness=True)
     assert len(reg2) == before + 1
     assert reg2.has("u-apple-999")
 
@@ -399,7 +404,7 @@ def test_registry_rebuilds_when_asset_set_changes(mini_asset_root):
 def test_registry_warns_but_keeps_stale_index_without_autobuild(
     mini_asset_root, caplog
 ):
-    """auto_build_index=False: stale set warns, new asset stays invisible."""
+    """auto_build_index=False + check_staleness=True warns on stale set."""
     import logging
     import shutil
 
@@ -409,6 +414,27 @@ def test_registry_warns_but_keeps_stale_index_without_autobuild(
     shutil.copytree(src, dst)
 
     with caplog.at_level(logging.WARNING):
-        reg = AssetRegistry(str(mini_asset_root), auto_build_index=False)
+        reg = AssetRegistry(
+            str(mini_asset_root),
+            auto_build_index=False,
+            check_staleness=True,
+        )
     assert not reg.has("u-apple-999")
     assert any("stale" in r.message.lower() for r in caplog.records)
+
+
+def test_registry_read_path_does_not_block_on_held_write_lock(
+    mini_asset_root: Path,
+):
+    """Reading an existing valid index never acquires the index write lock."""
+    from robo_orchard_sim.asset_manager.registry.build_index import (
+        asset_index_lock,
+    )
+
+    AssetRegistry(str(mini_asset_root))
+    index_path = default_asset_index_path(mini_asset_root)
+
+    with asset_index_lock(index_path):
+        reg = AssetRegistry(str(mini_asset_root))
+
+    assert len(reg) == 6

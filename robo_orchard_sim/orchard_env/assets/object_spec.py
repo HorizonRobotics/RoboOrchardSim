@@ -24,6 +24,7 @@ from pydantic import Field, field_validator, model_validator
 
 from robo_orchard_sim.asset_manager.metadata.joint_operations import (
     JointOperationMeta,
+    PlacementRegionMeta,
 )
 from robo_orchard_sim.ext.cfg_wrappers.assets_cfg import ArticulationCfg
 from robo_orchard_sim.ext.cfg_wrappers.materials import PreviewSurfaceCfg
@@ -84,6 +85,9 @@ class RigidObjectSpec(ObjectSpec):
     caption_path: str | None = None
     uuid: str | None = None
     category: str | None = None
+    super_category: str | None = None
+    asset_tags: tuple[str, ...] | None = None
+    """Resolved registry tags; None means no tag metadata was supplied."""
     actor_type: str = "object"
     attributes: dict[str, tuple[str, ...]] = Field(default_factory=dict)
     visual_color: tuple[float, float, float] | None = None
@@ -188,6 +192,7 @@ class ArticulatedObjectSpec(ArticulationSpec):
     uuid: str
     description: str
     category: str | None = None
+    super_category: str | None = None
     actor_type: str = "object"
     aabb_min: tuple[float, float, float] | None = None
     """Bounding-box corner, measured at a single joint configuration;
@@ -195,6 +200,7 @@ class ArticulatedObjectSpec(ArticulationSpec):
     aabb_max: tuple[float, float, float] | None = None
     tags: frozenset[str] = Field(default_factory=frozenset)
     joint_operations: tuple[JointOperationMeta, ...]
+    placement_regions: tuple[PlacementRegionMeta, ...] = ()
 
     def to_isaac_cfg(self) -> AssetArticulationCfg:
         """Patch registry-owned metadata onto the physical cfg."""
@@ -212,6 +218,7 @@ class ArticulatedObjectSpec(ArticulationSpec):
         cfg.aabb_min = self.aabb_min
         cfg.aabb_max = self.aabb_max
         cfg.joint_operations = self.joint_operations
+        cfg.placement_regions = self.placement_regions
         return cfg
 
     @field_validator("uuid", "description")

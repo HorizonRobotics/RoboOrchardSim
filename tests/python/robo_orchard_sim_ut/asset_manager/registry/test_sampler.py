@@ -18,6 +18,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+import yaml
 
 from robo_orchard_sim.asset_manager.registry.errors import (
     EmptyPoolError,
@@ -30,6 +31,12 @@ from robo_orchard_sim.asset_manager.registry.registry import (
 from robo_orchard_sim.asset_manager.registry.types import (
     AssetFilter,
     DistractorSpec,
+)
+from robo_orchard_sim.asset_manager.resolver.asset_resolver import (
+    AssetResolver,
+)
+from robo_orchard_sim.benchmark.manipulation.semantic_pick.pick_env import (
+    PickAttributeTaskDefinition,
 )
 
 
@@ -457,3 +464,61 @@ def test_sample_distractors_differ_color_excludes_overlapping_assets(
             DistractorSpec(min_count=2, max_count=2, differ=("color",)),
             np.random.default_rng(0),
         )
+
+
+@pytest.mark.parametrize("logic_mode", [None, "or", "not"])
+def test_pick_color_sampling_mixed_metadata_only_spawns_single_color_assets(
+    mini_asset_root, make_urdf, tmp_path, logic_mode
+):
+    # These candidates match the same categories as the single-color pool.
+    for name, category, color in (
+        ("mixed_apple", "apple", "blue, yellow"),
+        ("mixed_orange", "orange", "blue, yellow"),
+        ("no_color_apple", "apple", ""),
+    ):
+        asset_dir = mini_asset_root / "food" / "fruits" / name
+        asset_dir.mkdir()
+        (asset_dir / f"{name}.urdf").write_text(
+            make_urdf(uuid=name, category=category, color=color)
+        )
+        (asset_dir / f"{name}.usd").write_text("fake-usd-placeholder")
+    config = {
+        "scene": {"type": "room_table"},
+        "embodiment": {"type": "panda_droid"},
+        "instruction": {
+            "template": "pick_attribute",
+            "attribute_name": "color",
+        },
+        "task": {
+            "params": {} if logic_mode is None else {"logic_mode": logic_mode}
+        },
+        "asset_configs": {
+            "pick": {
+                "filter": {"category": "apple"},
+                "prim_name": "pick_object",
+            },
+            "distractors": {
+                "anchor": "pick",
+                "match": ["category"],
+                "differ": ["color"],
+                "min_count": 1,
+                "max_count": 2 if logic_mode == "not" else 1,
+            },
+        },
+    }
+    path = tmp_path / "pick_color.yaml"
+    path.write_text(yaml.safe_dump(config))
+    registry = AssetRegistry(str(mini_asset_root))
+    for seed in range(10):
+        task = PickAttributeTaskDefinition.build(
+            resolver=AssetResolver(registry, rng=np.random.default_rng(seed)),
+            config_path=str(path),
+        ).task
+        specs = [task.pick_object, *task.distractors]
+        assert all(len(spec.attributes["color"]) == 1 for spec in specs)
+        if logic_mode is None:
+            assert all(
+                spec.attributes["color"]
+                != task.pick_object.attributes["color"]
+                for spec in task.distractors
+            )

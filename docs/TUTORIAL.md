@@ -85,6 +85,10 @@ scene:
   step_fps: 30
   params: {}
 
+record:
+  image_fps: 30
+  data_fps: 30
+
 embodiment:
   type: dualarm_piper
   initial_pos: [0.0, 0.3, 0.0]
@@ -94,6 +98,10 @@ instruction:
   template: place_a2b_default
   template_mode: raw
 ```
+
+`record.image_fps` controls images; `record.data_fps` controls other step-mode
+data, including camera poses. Each defaults to 30 Hz. These settings do not
+enable recording or change scene timing; existing step-based sampling applies.
 
 ### Step 2: Assemble the `OrchardEnv`
 
@@ -185,7 +193,15 @@ the script itself.
 
 ## Part 2: Plug In Your Own Model
 
-Once the task side is ready, the next question is how to run evaluation with your own policy instead of the built-in dummy policy. The repository already shows the expected interface in [DummyPolicy.py](../robo_orchard_sim/policy/DummyPolicy.py).
+For YAML-based evaluation, run a compatible WebSocket policy service and set
+`policy.model_type: server` in the evaluation YAML. Use
+`policy.model_yaml` to specify a
+[connection YAML](../robo_orchard_sim/policy/configs/server.yaml) with the
+server's host and port.
+
+The following steps show the Python interface for custom local evaluator
+scripts, using [DummyPolicy](../robo_orchard_sim/policy/dummy/policy.py)
+as a reference.
 
 ### Step 1: Implement a Policy Class
 
@@ -276,29 +292,20 @@ In other words, the current action mode is joint-position control, expressed as 
 
 ### Step 4: Replace the Dummy Policy in Evaluation
 
-The example script currently builds:
+When using the Python evaluator API, replace the dummy config:
 
 ```python
 policy = DummyPolicyCfg()
 ```
 
-To deploy your own model, replace that line with your config:
+with your own config:
 
 ```python
 policy = MyPolicyCfg(checkpoint="checkpoints/my_model.pt")
 ```
 
-Then run:
-
-```bash
-python3 examples/manipulation-app/scripts/eval_policy.py \
-  --task-name my_task \
-  --episode-num 3 \
-  --max-steps 100 \
-  --output eval_result/isaac_eval/my_model_eval.json
-```
-
-If your model needs extra assets such as checkpoints, tokenizers, or normalization stats, load them inside your policy class so evaluation stays a single-entry workflow.
+Pass the config to the evaluator from your Python script. The YAML CLI
+only accepts the built-in `dummy` and remote `server` policy types.
 
 ## Part 3: Run an Evaluation
 

@@ -63,8 +63,8 @@ PANDA_DROID_ROBOT_INFO_CFGS = {
             arm_joint_names=("panda_joint[1-7]",),
             gripper_joint_names=("finger_joint",),
             gripper_body_names=(
-                "left_inner_finger",
-                "right_inner_finger",
+                ("left_inner_finger", "left_inner_knuckle"),
+                ("right_inner_finger", "right_inner_knuckle"),
             ),
             body_names=(
                 "panda_link0",

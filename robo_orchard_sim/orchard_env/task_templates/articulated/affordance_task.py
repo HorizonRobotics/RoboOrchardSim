@@ -18,16 +18,21 @@
 
 import math
 import re
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, ClassVar
 
 from robo_orchard_core.envs.managers.events import EventManagerCfg
 from robo_orchard_core.utils.config import Config
 
+from robo_orchard_sim.asset_manager.metadata import get_joint, get_operation
 from robo_orchard_sim.contracts.articulated_operation import (
     SUPPORTED_ARTICULATED_OPERATIONS,
     ArticulatedOperation,
 )
-from robo_orchard_sim.orchard_env.assets import JointOperationMeta
+from robo_orchard_sim.orchard_env.assets import (
+    ArticulatedObjectSpec,
+    JointOperationMeta,
+)
 from robo_orchard_sim.orchard_env.assets.task_assets import TaskAssets
 from robo_orchard_sim.orchard_env.task_templates.articulated.base import (
     PRIMARY_ROLE,
@@ -76,6 +81,14 @@ class AffordanceTask(ArticulatedTaskBase):
     """Evaluate each joint's operation from the asset's default state."""
 
     params: AffordanceTaskParams
+    evaluation_criteria_names: ClassVar[tuple[str, ...]] = (
+        "reach",
+        "contact",
+        "grasp",
+        "moved",
+        "target_joint_state",
+        "settled_at_target",
+    )
     ALLOWED_OPERATIONS: ClassVar[frozenset[ArticulatedOperation]] = (
         SUPPORTED_ARTICULATED_OPERATIONS
     )
@@ -86,7 +99,63 @@ class AffordanceTask(ArticulatedTaskBase):
         assets: TaskAssets,
         params: AffordanceTaskParams | None = None,
         instruction: InstructionWrapper | None = None,
+        role_bindings: Mapping[str, TargetRef] | None = None,
     ) -> None:
+        self._explicit_primary: TargetRef | None = None
+        if role_bindings is not None:
+            if set(role_bindings) != {PRIMARY_ROLE} or not isinstance(
+                role_bindings[PRIMARY_ROLE], TargetRef
+            ):
+                raise ValueError("Affordance requires one primary TargetRef")
+            target = role_bindings[PRIMARY_ROLE]
+            if target.semantic_name is None or target.operation is None:
+                raise ValueError(
+                    f"Affordance requires part and operation: {target}"
+                )
+            assets = assets.with_default_namespace("objects")
+            matches = [
+                spec
+                for spec in assets.by_role(PRIMARY_ROLE)
+                if spec.scene_name == target.scene_name
+            ]
+            if len(matches) != 1 or not isinstance(
+                matches[0], ArticulatedObjectSpec
+            ):
+                raise ValueError(f"Ineligible affordance primary: {target}")
+            primary = matches[0]
+            try:
+                joint = get_joint(
+                    primary.joint_operations, target.semantic_name
+                )
+                operation = get_operation(
+                    primary.joint_operations,
+                    target.semantic_name,
+                    target.operation,
+                )
+            except KeyError as error:
+                raise ValueError(
+                    f"Invalid affordance target {target}: {error}"
+                ) from error
+            if (
+                target.operation not in self.ALLOWED_OPERATIONS
+                or not joint.outcome_link
+                or not operation.effective_interaction_links
+            ):
+                raise ValueError(f"Ineligible affordance operation: {target}")
+            assets = TaskAssets(
+                role_candidates={
+                    **assets.role_candidates,
+                    PRIMARY_ROLE: [
+                        primary,
+                        *(
+                            spec
+                            for spec in assets.by_role(PRIMARY_ROLE)
+                            if spec.scene_name != target.scene_name
+                        ),
+                    ],
+                }
+            )
+            self._explicit_primary = target
         params = params or AffordanceTaskParams()
         super().__init__(
             assets=assets,
@@ -105,6 +174,8 @@ class AffordanceTask(ArticulatedTaskBase):
         del swap
         if role_id != PRIMARY_ROLE:
             return super().get_role_candidates(role_id)
+        if self._explicit_primary is not None:
+            return [self._explicit_primary]
         candidates = []
         for joint in self.primary.joint_operations:
             operation = self._default_operation(joint)
@@ -313,14 +384,7 @@ class AffordanceTask(ArticulatedTaskBase):
                     validation.dwell_steps,
                 ),
             ],
-            criteria_name=[
-                "reach",
-                "contact",
-                "grasp",
-                "moved",
-                "target_joint_state",
-                "settled_at_target",
-            ],
+            criteria_name=list(self.evaluation_criteria_names),
             success_criteria=[3] if is_press else [5],
             progress_criteria=[1, 3] if is_press else [0, 1, 3, 4, 5],
         )

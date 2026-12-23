@@ -25,6 +25,9 @@ from robo_orchard_sim.asset_manager.metadata.joint_operations import (
     get_operation,
     load_articulation_metadata,
 )
+from robo_orchard_sim.asset_manager.metadata.placement_regions import (
+    PlacementRegionMeta,
+)
 from robo_orchard_sim.asset_manager.metadata.urdf import (
     ParsedUrdf,
     parse_urdf_extra_info,
@@ -35,6 +38,7 @@ __all__ = [
     "ArticulationOperationMeta",
     "ArticulationRootMeta",
     "JointOperationMeta",
+    "PlacementRegionMeta",
     "ParsedUrdf",
     "get_joint",
     "get_operation",

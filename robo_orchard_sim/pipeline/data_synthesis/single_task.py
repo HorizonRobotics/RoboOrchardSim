@@ -134,16 +134,19 @@ def bind_instruction_actor_descriptions(
     """Bind role descriptions to their current scene actors."""
     descriptions_by_scene: dict[str, str] = {}
     for role_id, description in descriptions_by_role.items():
-        scene_name = role_registry.resolve_one(role_id, env_idx).scene_name
-        if (
-            scene_name in descriptions_by_scene
-            and descriptions_by_scene[scene_name] != description
-        ):
-            raise ValueError(
-                f"Scene actor {scene_name!r} has conflicting instruction "
-                "descriptions."
-            )
-        descriptions_by_scene[scene_name] = description
+        resolved = role_registry.resolve(role_id, env_idx)
+        targets = resolved if isinstance(resolved, list) else [resolved]
+        for target in targets:
+            scene_name = target.scene_name
+            if (
+                scene_name in descriptions_by_scene
+                and descriptions_by_scene[scene_name] != description
+            ):
+                raise ValueError(
+                    f"Scene actor {scene_name!r} has conflicting instruction "
+                    "descriptions."
+                )
+            descriptions_by_scene[scene_name] = description
     return descriptions_by_scene
 
 
@@ -381,6 +384,28 @@ class TaskDataSynthesisRunner:
             seed=seed,
             swap_enabled=self.cfg.swap_enabled,
         )
+        if (
+            getattr(
+                getattr(orchard_env.task, "params", None), "logic_mode", None
+            )
+            is not None
+        ):
+            from robo_orchard_sim.task_components.role_registry import (
+                TargetRef,
+            )
+
+            ep = orchard_env.task.resolve_logic_episode(seed=seed)
+            if hasattr(ep, "valid_targets"):
+                role_registry.bind_many(
+                    0, "pick", [TargetRef(name) for name in ep.valid_targets]
+                )
+            elif hasattr(ep, "valid_picks") and hasattr(ep, "valid_places"):
+                role_registry.bind_many(
+                    0, "pick", [TargetRef(name) for name in ep.valid_picks]
+                )
+                role_registry.bind_many(
+                    0, "place", [TargetRef(name) for name in ep.valid_places]
+                )
         if self.cfg.enable_recording:
             self.prepare_recording(
                 orchard_env=orchard_env,

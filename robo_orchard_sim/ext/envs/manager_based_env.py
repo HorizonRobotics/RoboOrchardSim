@@ -51,6 +51,7 @@ from robo_orchard_sim.ext.envs.managers.record import (
     RecordManagerCfg,
     RecordTermBaseCfg,
 )
+from robo_orchard_sim.ext.models.sensors.camera import Camera, TiledCamera
 from robo_orchard_sim.utils.config import ClassType_co
 
 # EnvReturnType: TypeAlias = Tuple[ObsReturnType, dict]
@@ -72,6 +73,8 @@ class ResetEvent(_BaseResetEvent):
     """
 
     role_bindings: Mapping[str, Any] | None = None
+    rerender_required: bool = False
+    """Whether events require fresh camera images before observations."""
 
 
 IsaacManagerBasedEnvType_co = TypeVar(
@@ -116,12 +119,20 @@ class IsaacManagerBasedEnv(
         self.event_manager.notify(self.START_UP[0], self.START_UP[1]())
 
     def step(
-        self, action: Dict[str, torch.Tensor] | None = None
+        self,
+        action: Dict[str, torch.Tensor] | None = None,
+        *,
+        record: bool = True,
     ) -> EnvReturnType:
         """Execute one step of the environment.
 
         Wrapper for the `ManagerBasedEnv.step` method to support empty actions
         and wrapped managers.
+
+        Args:
+            action: Action to apply, or None to skip action processing.
+            record: Record observations immediately. Callers that need to
+                score first can record them with the pre-step index instead.
         """
 
         if action is not None:
@@ -160,7 +171,8 @@ class IsaacManagerBasedEnv(
 
         # step end
         observations = self.observation_manager.get_observations()
-        self.record_manager.record_step(observations)
+        if record:
+            self.record_manager.record_step(observations)
         self._step_count += 1
 
         return EnvStepReturn(
@@ -185,12 +197,20 @@ class IsaacManagerBasedEnv(
         IsaacEnv.reset(self, seed=seed, env_ids=env_ids)
         self._step_count = 0
         # notify the reset event
-        self.event_manager.notify(
-            self.RESET[0],
-            self.RESET[1](
-                env_ids=env_ids, seed=seed, role_bindings=role_bindings
-            ),
+        reset_event = self.RESET[1](
+            env_ids=env_ids, seed=seed, role_bindings=role_bindings
         )
+        self.event_manager.notify(self.RESET[0], reset_event)
+        if reset_event.rerender_required and self.sim.has_rtx_sensors():
+            # Events may run after camera randomization (notably layout
+            # placement). Render only once they have all finished, regardless
+            # of the ordinary rerender_on_reset setting.
+            self.sim.render()
+            for sensor in self.scene.sensors.values():
+                if isinstance(sensor, (Camera, TiledCamera)):
+                    # A later event may already have read camera.data. Make
+                    # the final observation consume the newly rendered frame.
+                    sensor.reset(env_ids)
         observations = self.observation_manager.get_observations()
         self.record_manager.record_post_reset(
             observations, datetime.datetime.now()

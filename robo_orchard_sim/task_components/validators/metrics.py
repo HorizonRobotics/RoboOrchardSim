@@ -40,6 +40,7 @@ from robo_orchard_sim.task_components.validators.role_scope import (
 )
 
 if TYPE_CHECKING:
+    from robo_orchard_sim.task_components.role_registry import TargetRef
     from robo_orchard_sim.task_components.validators.context import (
         ValidatorContext,
     )
@@ -52,7 +53,10 @@ def _serialize_entity_key(entity: SceneEntityKey) -> str:
     if isinstance(entity, str):
         return entity
     if isinstance(entity, SceneBodyKey):
-        return f"{entity.scene_name}/body:{entity.body_name}"
+        body_key = f"{entity.scene_name}/body:{entity.body_name}"
+        if entity.placement_region is not None:
+            return f"{body_key}/region:{entity.placement_region}"
+        return body_key
     if isinstance(entity, SceneJointKey):
         return f"{entity.scene_name}/joint:{entity.joint_name}"
     raise TypeError(f"Unsupported scene entity key: {type(entity).__name__}")
@@ -617,7 +621,7 @@ class BoundRoleJointDeltaSelector(_BoundJointOperationSelector):
 
 
 class BoundRolePairMetricSelector:
-    """Select one binary metric using two current role bindings."""
+    """Select any bound binary relation with optional pair-specific dwell."""
 
     def __init__(
         self,
@@ -627,7 +631,19 @@ class BoundRolePairMetricSelector:
         subject_role: str,
         object_role: str,
         metric: str,
+        entity_resolvers: Mapping[
+            str, Callable[[object, TargetRef], SceneEntityKey]
+        ]
+        | None = None,
+        object_entities_resolver: Callable[
+            [object, TargetRef], Sequence[SceneEntityKey]
+        ]
+        | None = None,
+        gate: Callable | None = None,
+        dwell_steps: int = 1,
     ) -> None:
+        if dwell_steps < 1:
+            raise ValueError("dwell_steps must be >= 1.")
         for role_id in (subject_role, object_role):
             candidates = metric_store.scope.entities_for_role(role_id)
             if not candidates:
@@ -639,13 +655,27 @@ class BoundRolePairMetricSelector:
         self.subject_role = subject_role
         self.object_role = object_role
         self.metric = metric
+        self.entity_resolvers = dict(entity_resolvers or {})
+        self.object_entities_resolver = object_entities_resolver
+        self.gate = gate
+        self.dwell_steps = dwell_steps
+        self._streaks: dict[tuple[int, EntityId, EntityId], int] = {}
+        self._observed_metrics: dict[int, SceneMetrics] = {}
+        self._observed_pairs: dict[int, tuple[RelationKey, ...]] = {}
+        self._matches: dict[int, bool] = {}
 
     def __call__(self, env, env_idx: int = 0) -> bool:
         subject = self._bound_entity(env, self.subject_role, env_idx)
-        object_ = self._bound_entity(env, self.object_role, env_idx)
+        if self.object_entities_resolver is None:
+            objects = (self._bound_entity(env, self.object_role, env_idx),)
+        else:
+            target = self.context.role_registry.resolve_one(
+                self.object_role, env_idx
+            )
+            objects = tuple(self.object_entities_resolver(env, target))
         for role_id, entity_id in (
             (self.subject_role, subject),
-            (self.object_role, object_),
+            *((self.object_role, object_) for object_ in objects),
         ):
             if entity_id not in self.metric_store.scope.entities_for_role(
                 role_id
@@ -654,12 +684,39 @@ class BoundRolePairMetricSelector:
                     f"Role '{role_id}' is bound to '{entity_id}', which is "
                     "outside its role-scope candidates."
                 )
-        return bool(
-            self.metric_store.current.binary.get(self.metric, {}).get(
-                (subject, object_),
-                False,
+        pairs = tuple((subject, object_) for object_ in objects)
+        current = self.metric_store.current
+        if (
+            self._observed_metrics.get(env_idx) is current
+            and self._observed_pairs.get(env_idx) == pairs
+        ):
+            return self._matches[env_idx]
+        self._streaks = {
+            key: streak
+            for key, streak in self._streaks.items()
+            if key[0] != env_idx or key[1:] in pairs
+        }
+        gate_met = self.gate is None or bool(self.gate(env, env_idx=env_idx))
+        relations = current.binary.get(self.metric, {})
+        matched = False
+        for pair in pairs:
+            key = (env_idx, *pair)
+            pair_met = gate_met and relations.get(pair, False)
+            self._streaks[key] = (
+                self._streaks.get(key, 0) + 1 if pair_met else 0
             )
-        )
+            matched |= self._streaks[key] >= self.dwell_steps
+        self._observed_metrics[env_idx] = current
+        self._observed_pairs[env_idx] = pairs
+        self._matches[env_idx] = matched
+        return matched
+
+    def reset(self) -> None:
+        """Clear consecutive observations for every bound relation."""
+        self._streaks.clear()
+        self._observed_metrics.clear()
+        self._observed_pairs.clear()
+        self._matches.clear()
 
     def _bound_entity(
         self,
@@ -668,6 +725,9 @@ class BoundRolePairMetricSelector:
         env_idx: int,
     ) -> SceneEntityKey:
         target = self.context.role_registry.resolve_one(role_id, env_idx)
+        resolver = self.entity_resolvers.get(role_id)
+        if resolver is not None:
+            return resolver(env, target)
         if target.semantic_name is None:
             return target.scene_name
         return resolve_bound_operation(env, target).interaction_body_key

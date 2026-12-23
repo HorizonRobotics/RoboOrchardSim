@@ -17,7 +17,7 @@
 """Shared task-definition registration helpers."""
 
 from __future__ import annotations
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeVar, cast
 
 from robo_orchard_sim.benchmark.base import TaskDefinition
 from robo_orchard_sim.orchard_env.orchard_env import OrchardEnv
@@ -30,17 +30,19 @@ if TYPE_CHECKING:
     from robo_orchard_sim.asset_manager.resolver.asset_resolver import (
         AssetResolver,
     )
+    from robo_orchard_sim.orchard_env.task_templates.task_base import TaskBase
     from robo_orchard_sim.task_components.role_registry import RoleRegistry
     from robo_orchard_sim.task_components.trajs_gen.base_executor import (
         BaseExecutorCfg,
     )
 
 _TASK_REGISTRY: dict[str, type[TaskDefinition]] = {}
+TaskDefinitionType = TypeVar("TaskDefinitionType", bound=TaskDefinition)
 
 
 def register_task(
-    task_definition: type[TaskDefinition],
-) -> type[TaskDefinition]:
+    task_definition: type[TaskDefinitionType],
+) -> type[TaskDefinitionType]:
     """Register one task definition class under its namespace."""
     namespace = task_definition.namespace
     registered = _TASK_REGISTRY.get(namespace)
@@ -78,17 +80,30 @@ def build_task(
         resolver=resolver,
         config_path=config_path,
     )
-    instruction = orchard_env.task.instruction
-    if instruction is not None:
-        actor_specs = resolve_instruction_assets(
-            task=orchard_env.task,
-            resolver=resolver,
-        )
-        if actor_specs:
-            orchard_env.task.instruction = bind_instruction_assets(
-                instruction,
-                actor_specs,
+    record = task_definition.resolve_record_config(config_path=config_path)
+    orchard_env.record_image_fps = record.image_fps
+    orchard_env.record_data_fps = record.data_fps
+    from robo_orchard_sim.orchard_env.task_templates.composite_task import (
+        CompositeTask,
+    )
+
+    task = orchard_env.task
+    leaves = (
+        [step.task for step in task.steps]
+        if isinstance(task, CompositeTask)
+        else [cast("TaskBase", task)]
+    )
+    for leaf in leaves:
+        instruction = leaf.instruction
+        if instruction is not None:
+            actor_specs = resolve_instruction_assets(
+                task=leaf,
+                resolver=resolver,
             )
+            if actor_specs:
+                leaf.instruction = bind_instruction_assets(
+                    instruction, actor_specs
+                )
     return orchard_env
 
 

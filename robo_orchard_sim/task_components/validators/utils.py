@@ -70,7 +70,20 @@ def is_object_center_in_obb(
     local_min = np.array([mn[0], mn[1], mn[2]]) * scale
     local_max = np.array([mx[0], mx[1], mx[2]]) * scale
 
-    pose = obb_pose[idx_env]
+    return point_in_obb_bounds(
+        obb_pose[idx_env], point, local_min, local_max, axes=axes
+    )
+
+
+def point_in_obb_bounds(
+    pose: np.ndarray,
+    point: np.ndarray,
+    local_min: np.ndarray,
+    local_max: np.ndarray,
+    *,
+    axes: str = "xy",
+) -> bool:
+    """Compare a world point against bounds in the live pose frame."""
     pos = pose[:3].astype(float)
     qw = float(pose[3])
     qx, qy, qz = float(pose[4]), float(pose[5]), float(pose[6])

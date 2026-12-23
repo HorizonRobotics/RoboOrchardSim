@@ -24,7 +24,9 @@ from robo_orchard_sim.pipeline.evaluator import (
     EpisodeResult,
     EvaluationResult,
     EvaluationSummary,
+    EvaluatorCfg,
     ShardSummary,
+    SummaryMetrics,
     TaskSummary,
 )
 from robo_orchard_sim.pipeline.evaluator.distributed import (
@@ -65,6 +67,76 @@ def outcome(name: str, successes: list[bool], error: str | None = None):
             ],
         )
     return ShardSummary(shard, result=result, error=error)
+
+
+def test_summary_metrics_subtask_queue_unstarted_rounds_count_as_failures(
+    monkeypatch,
+):
+    from test_evaluator import (
+        TestEvaluator as RuntimeHarness,
+        _QueueSingleStepPolicy as QueueSingleStepPolicy,
+        _StepState as StepState,
+        _StubOrchardEnv as StubOrchardEnv,
+        _StubStepEnv as StubStepEnv,
+        _TimelineQueueTask as TimelineQueueTask,
+    )
+
+    completed_episodes = [True, False]
+    orchards = []
+    for complete in completed_episodes:
+        states = [StepState(terminated=not complete)] + [
+            StepState() for _ in range(6)
+        ]
+        env = StubStepEnv(episodes=[states])
+        orchard = StubOrchardEnv(env=env, success_steps=[])
+        orchard.task = TimelineQueueTask()
+        orchards.append(orchard)
+    RuntimeHarness().patch_runtime(monkeypatch, tasks=orchards)
+    with EvaluatorCfg(
+        task_name="place_a2b",
+        asset_root="/assets",
+        episode_num=len(completed_episodes),
+        num_rounds=3,
+        max_steps=7,
+    )() as evaluator:
+        result = evaluator.evaluate(QueueSingleStepPolicy())
+    summary = SummaryMetrics.from_results([result])
+
+    assert summary.stage_success_rate == {
+        "subtask_1/placed": 1.0,
+        "subtask_2/placed": 0.5,
+        "subtask_3/placed": 0.5,
+    }
+    assert (summary.success_rate, summary.avg_progress) == (
+        0.5,
+        pytest.approx(2 / 3),
+    )
+
+
+def test_summary_metrics_stage_not_configured_excludes_episode_from_rate():
+    stage = "subtask_2/place_within_xy"
+    criteria = [{stage: False}, {stage: False}, {stage: True}, {}]
+    result = EvaluationResult(
+        episode_num=len(criteria),
+        seed_start=0,
+        success_rate=0.0,
+        average_progress=0.0,
+        episode_results=[
+            EpisodeResult(
+                seed=seed,
+                success=False,
+                progress=0.0,
+                steps=1,
+                stop_reason="max_steps",
+                metrics={"criteria_reached": reached},
+            )
+            for seed, reached in enumerate(criteria)
+        ],
+    )
+
+    assert SummaryMetrics.from_results([result]).stage_success_rate == {
+        stage: pytest.approx(1 / 3)
+    }
 
 
 def test_evaluation_summary_unequal_tasks_weights_completed_episodes():

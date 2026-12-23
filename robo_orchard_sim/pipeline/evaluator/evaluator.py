@@ -19,13 +19,16 @@
 from __future__ import annotations
 import os
 from contextlib import contextmanager
-from dataclasses import dataclass
+from copy import deepcopy
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Generator
+from typing import TYPE_CHECKING, Annotated, Any, Generator
 
 import numpy as np
 import torch
+import yaml
+from pydantic import Field, StrictBool, model_validator
 from robo_orchard_core.envs.env_base import EnvStepReturn
 from robo_orchard_core.policy.base import PolicyConfig, PolicyMixin
 from robo_orchard_core.utils.config import (
@@ -35,16 +38,37 @@ from robo_orchard_core.utils.config import (
 )
 
 from robo_orchard_sim.contracts.joint_command import UnifiedJointCommand
-from robo_orchard_sim.contracts.policy_binding import CanonicalPolicyInput
+from robo_orchard_sim.contracts.policy_binding import (
+    CanonicalPolicyInput,
+    PolicyRequirement,
+)
+from robo_orchard_sim.orchard_env.camera_mode import CameraMode
+from robo_orchard_sim.orchard_env.task_templates.composite_task import (
+    CompositeStep,
+    CompositeTask,
+)
 from robo_orchard_sim.pipeline.evaluator.base import (
     RESAMPLE_ATTEMPT_MULTIPLIER,
     EpisodeResult,
     EvaluationResult,
+    InstructionMode,
     SkippedEpisode,
+    adjudicate_negative_frame,
+    resolve_effective_rounds,
+    resolve_instruction_mode,
+    validate_subtask_config,
 )
 from robo_orchard_sim.policy.canonicalizer import (
     canonicalize_observations,
     validate_policy_compatibility,
+)
+from robo_orchard_sim.policy.chunk_lifecycle import (
+    ChunkedPolicy,
+    PendingActionsPolicy,
+)
+from robo_orchard_sim.task_components.role_registry import (
+    RoleRegistry,
+    TargetRef,
 )
 from robo_orchard_sim.task_components.selector import (
     SelectorName,
@@ -66,6 +90,7 @@ if TYPE_CHECKING:
     )
     from robo_orchard_sim.launcher import SimpleIsaacAppLauncher
     from robo_orchard_sim.orchard_env.orchard_env import OrchardEnv
+    from robo_orchard_sim.task_components.validators import negative_validator
 
 __all__ = [
     "Evaluator",
@@ -74,6 +99,154 @@ __all__ = [
     "LaunchConfig",
     "evaluation_runtime",
 ]
+
+
+class _UnsupportedSubtaskQueueError(ValueError):
+    """The task or validator cannot execute a multi-round evaluation."""
+
+
+@dataclass
+class _EpisodeMonitor:
+    validator: negative_validator.NegativeValidator
+    applicable: tuple[bool, ...]
+
+
+def _log_negative_events(report: dict[str, Any]) -> None:
+    failed = report["triggered"]
+    events = report["violations"] if failed else report["diagnostics"]
+    if not events:
+        return
+    first = events[0]
+    prefix = (
+        "[negative_validation] episode={episode} action_step={action_step}"
+    ).format(**first)
+    if first["subtask_index"] is not None:
+        prefix += " subtask={subtask_index}".format(**first)
+
+    def describe(event: dict[str, Any]) -> str:
+        label = "reason" if failed else "candidate"
+        fields = ["{}={}".format(label, event["reason"])]
+        for key in ("source", "allowed", "actual"):
+            if event.get(key) is not None:
+                fields.append(f"{key}={event[key]}")
+        return " ".join(fields)
+
+    result = "failed" if failed else "diagnostic"
+    details = "; ".join(describe(event) for event in events)
+    cause = (
+        "stop_reason=negative_violation"
+        if failed
+        else "suppressed_by=same_step_success"
+    )
+    print(f"{prefix} result={result} {details} {cause}")
+
+
+def _new_subtask_records(
+    queue: list[dict[str, TargetRef]],
+    validator: Validator | None,
+    *,
+    subtask_max_steps: list[int | None] | None = None,
+) -> list[dict[str, Any]]:
+    """Initialize round records without activating future validators."""
+    criteria = (
+        dict.fromkeys(validator.criteria_name, False) if validator else {}
+    )
+    stages = (
+        {
+            validator.criteria_name[index]: 0.0
+            for index in validator.progress_criteria
+        }
+        if validator
+        else {}
+    )
+    records = [
+        {
+            "index": index + 1,
+            "targets": {
+                role_id: asdict(target) for role_id, target in bindings.items()
+            },
+            "instruction": None,
+            "start_step": None,
+            "end_step": None,
+            "success": False,
+            "progress": 0.0,
+            "metrics": {"criteria_reached": dict(criteria)},
+            "stage_scores": dict(stages),
+            "checker_summary": None,
+        }
+        for index, bindings in enumerate(queue)
+    ]
+    if subtask_max_steps is not None:
+        for record, max_step in zip(records, subtask_max_steps, strict=True):
+            record["max_step"] = max_step
+    return records
+
+
+def _activate_subtask_record(record: dict, validator: Validator) -> None:
+    record["metrics"] = {
+        "criteria_reached": dict.fromkeys(validator.criteria_name, False)
+    }
+    record["stage_scores"] = {
+        validator.criteria_name[index]: 0.0
+        for index in validator.progress_criteria
+    }
+
+
+def _aggregate_subtasks(
+    records: list[dict[str, Any]],
+    *,
+    criteria_by_subtask: list[tuple[str, ...]] | None = None,
+) -> ValidatorOutput:
+    """Combine equally weighted rounds into the existing result format."""
+    num_rounds = len(records)
+    ordered_progress = 0.0
+    for record in records:
+        ordered_progress += record["progress"]
+        if not record["success"]:
+            break
+    criteria_reached = {}
+    stage_scores = {}
+    for index, record in enumerate(records):
+        prefix = "subtask_{}".format(record["index"])
+        if criteria_by_subtask is not None:
+            criteria_reached.update(
+                (f"{prefix}/{name}", False)
+                for name in criteria_by_subtask[index]
+            )
+        for name, reached in record["metrics"]["criteria_reached"].items():
+            criteria_reached[f"{prefix}/{name}"] = bool(reached)
+        for name, score in record["stage_scores"].items():
+            stage_scores[f"{prefix}/{name}"] = score / num_rounds
+    output = ValidatorOutput(
+        success=all(record["success"] for record in records),
+        progress=sum(record["progress"] for record in records) / num_rounds,
+        metrics={
+            "subtasks": deepcopy(records),
+            "criteria_reached": criteria_reached,
+            "task_progress_ordered": ordered_progress / num_rounds,
+        },
+        stage_scores=stage_scores,
+    )
+    reports = [
+        record["metrics"]["negative_validation"]
+        for record in records
+        if "negative_validation" in record["metrics"]
+    ]
+    if reports:
+        last = reports[-1]
+        output.failed = last["triggered"]
+        output.failure_reason = last["failure_reason"]
+        output.metrics["negative_validation"] = deepcopy(
+            {
+                **last,
+                "diagnostics": [
+                    event
+                    for report in reports
+                    for event in report["diagnostics"]
+                ],
+            }
+        )
+    return output
 
 
 def _get_task_builder():
@@ -196,9 +369,11 @@ class Evaluator:
         self._task: OrchardEnv | None = None
         self._record_run_dir: str | None = None
         self._recording_enabled = self.cfg.enable_recording
+        self._recording_started = False
         # Built once for role-based tasks and rebound each episode, so
         # that anything holding a reference follows the current target.
         self._role_registry: Any = None
+        self._active_step: CompositeStep | None = None
         self._active_snapshot_uuids: frozenset[str] | None = None
         self._splits: AssetSplits | None = None
         self._asset_registry = _create_asset_registry(self.cfg.asset_root)
@@ -272,6 +447,16 @@ class Evaluator:
             EvaluationResult: Aggregated episode evaluation statistics.
         """
         policy = self._normalize_policy(policy_or_cfg)
+        if self.cfg.camera_mode == "rgb_only":
+            requirement = self._get_policy_requirement(policy)
+            if (
+                requirement is not None
+                and "depth" in requirement.required_camera_modalities
+            ):
+                raise ValueError(
+                    "camera_mode=rgb_only is incompatible with a policy "
+                    "that requires depth."
+                )
         self._ensure_launcher()
         resolution_error_cls = _get_asset_resolution_error_cls()
 
@@ -374,6 +559,7 @@ class Evaluator:
                 self._recording_enabled = self._should_record_episode(
                     global_idx
                 )
+                self._recording_started = False
                 # Under swap the whole point is that the instruction is
                 # the only thing that changed, so the episodes of one
                 # scene reset from the same seed and the objects land
@@ -384,14 +570,6 @@ class Evaluator:
                     if self.cfg.swap.enabled
                     else scene_seed + episode_in_scene
                 )
-                record_dir = None
-                if self._recording_enabled:
-                    record_dir = os.path.join(
-                        self._scene_record_dir(
-                            scene_idx=scene_idx - 1, seed=scene_seed
-                        ),
-                        f"episode_{global_idx:04d}_seed_{episode_seed}",
-                    )
                 try:
                     result = self._run_episode(
                         env=env,
@@ -400,6 +578,9 @@ class Evaluator:
                         episode_idx=episode_in_scene,
                         global_episode_idx=global_idx,
                     )
+                except _UnsupportedSubtaskQueueError:
+                    self._close_env()
+                    raise
                 except Exception as exc:
                     print(
                         f"Episode {global_idx + 1}/"
@@ -410,12 +591,16 @@ class Evaluator:
                         episode_idx=global_idx,
                         seed=episode_seed,
                         exc=exc,
-                        record_dir=record_dir,
                     )
-                if record_dir is not None:
+                if self._recording_started:
                     result.metrics = {
                         **result.metrics,
-                        "record_dir": record_dir,
+                        "record_dir": os.path.join(
+                            self._scene_record_dir(
+                                scene_idx=scene_idx - 1, seed=scene_seed
+                            ),
+                            f"episode_{global_idx:04d}_seed_{episode_seed}",
+                        ),
                     }
                 episode_results.append(result)
 
@@ -446,21 +631,16 @@ class Evaluator:
         episode_idx: int,
         seed: int,
         exc: Exception,
-        record_dir: str | None = None,
     ) -> EpisodeResult:
         """Build a complete failed episode result for per-seed errors."""
         error_type = type(exc).__name__
-        metrics = {}
-        if self._recording_enabled and record_dir is not None:
-            metrics["record_dir"] = record_dir
-
         return EpisodeResult(
             seed=seed,
             success=False,
             progress=0.0,
             steps=0,
             stop_reason=f"episode_error:{error_type}",
-            metrics=metrics,
+            metrics={},
         )
 
     def create_launcher(self) -> SimpleIsaacAppLauncher:
@@ -546,6 +726,7 @@ class Evaluator:
             task = self._build_task_from_cfg(seed=seed)
         self._task = task
 
+        task.configure_camera_mode(self.cfg.camera_mode)
         env_cfg = task.to_isaac_env_cfg()
         env_context_manager_cls = _get_isaac_env_context_manager_cls()
         self._env_cm = env_context_manager_cls(
@@ -624,7 +805,17 @@ class Evaluator:
         if self._task is None:
             self._ensure_env()
         assert self._task is not None
-        return self._task.task
+        task = self._task.task
+        if isinstance(task, CompositeTask):
+            return (self._active_step or task.steps[0]).task
+        return task
+
+    def _get_composite_task(self) -> CompositeTask | None:
+        if self._task is not None and isinstance(
+            self._task.task, CompositeTask
+        ):
+            return self._task.task
+        return None
 
     def _bind_roles_for_episode(self, episode_idx: int, seed: int) -> None:
         """Point each declared role at its target for this episode.
@@ -633,8 +824,6 @@ class Evaluator:
         whoever holds a reference to it follows along without being
         rebuilt.
         """
-        from robo_orchard_sim.task_components.role_registry import RoleRegistry
-
         task = self._get_runtime_task()
 
         if self._role_registry is None:
@@ -657,12 +846,21 @@ class Evaluator:
             else:
                 self._role_registry.bind_many(0, role_id, list(candidates))
 
+    def _bind_subtask_roles(self, bindings: dict[str, TargetRef]) -> None:
+        """Rebind queue targets without changing the task or scene."""
+        if (
+            self._role_registry is None
+            or self._get_composite_task() is not None
+        ):
+            self._role_registry = RoleRegistry(num_envs=1)
+        for role_id, target in bindings.items():
+            self._role_registry.bind_one(0, role_id, target)
+
     def _build_validator_context(self) -> ValidatorContext:
         """Build the runtime context the validator and instruction share."""
         if self._task is None:
             self._ensure_env()
         assert self._task is not None
-        from robo_orchard_sim.task_components.role_registry import RoleRegistry
 
         # Episodes always bind before this runs; the fallback registry
         # only serves callers that build a context outside that loop.
@@ -735,7 +933,9 @@ class Evaluator:
 
         # One scene's episodes share a writer root, so each episode needs
         # its own prefix to land in a directory of its own.
-        record_manager.start_record(prefix=prefix or "")
+        self._recording_started = record_manager.start_record(
+            prefix=prefix or ""
+        )
 
     def _build_episode_metadata(
         self,
@@ -781,9 +981,35 @@ class Evaluator:
             "task_success": float(validator_output.success),
             "task_progress": float(validator_output.progress),
         }
+        if "subtasks" in validator_output.metrics:
+            meta_data["task_progress_ordered"] = validator_output.metrics[
+                "task_progress_ordered"
+            ]
+            meta_data["subtasks"] = [
+                {
+                    "index": record["index"],
+                    "instruction": record["instruction"],
+                    "start_step": record["start_step"],
+                    "end_step": record["end_step"],
+                    "success": record["success"],
+                    "progress": record["progress"],
+                }
+                for record in validator_output.metrics["subtasks"]
+            ]
+            for metadata, record in zip(
+                meta_data["subtasks"],
+                validator_output.metrics["subtasks"],
+                strict=True,
+            ):
+                if "max_step" in record:
+                    metadata["max_step"] = record["max_step"]
         if instruction_text is not None:
             meta_data["instruction"] = instruction_text
 
+        if "negative_validation" in validator_output.metrics:
+            meta_data["negative_validation"] = validator_output.metrics[
+                "negative_validation"
+            ]
         return meta_data
 
     def _build_policy_instruction(
@@ -794,6 +1020,14 @@ class Evaluator:
         actor_description_seed: int,
         context: ValidatorContext | None = None,
     ) -> str | None:
+        composite = self._get_composite_task()
+        if composite is not None:
+            assert self._active_step is not None
+            return (
+                composite.params.full_instruction
+                if self.cfg.instruction_mode == "full"
+                else self._active_step.instruction
+            )
         task = self._get_runtime_task()
         if task.instruction is None:
             return None
@@ -818,7 +1052,9 @@ class Evaluator:
         validator_output: ValidatorOutput,
         instruction_text: str | None,
     ) -> None:
-        if self.cfg.num_record is not None and not self._recording_enabled:
+        if not self._recording_started and (
+            self.cfg.enable_recording or self.cfg.num_record is not None
+        ):
             return
         record_manager = getattr(env, "record_manager", None)
         if record_manager is None:
@@ -860,9 +1096,9 @@ class Evaluator:
         seed: int,
         *,
         episode_idx: int = 0,
-        global_episode_idx: int = 0,
         template_seed: int | None = None,
         actor_description_seed: int | None = None,
+        subtask_bindings: dict[str, TargetRef] | None = None,
     ) -> tuple[
         dict[str, Any],
         list[str],
@@ -873,7 +1109,10 @@ class Evaluator:
         # Bind this episode's targets before the reset, so the terms
         # that place objects, the validator and the instruction all
         # describe the same ones.
-        self._bind_roles_for_episode(episode_idx, seed)
+        if subtask_bindings is None:
+            self._bind_roles_for_episode(episode_idx, seed)
+        else:
+            self._bind_subtask_roles(subtask_bindings)
         reset_return = env.reset(
             seed=seed,
             role_bindings=(
@@ -887,23 +1126,56 @@ class Evaluator:
         settle_return = self._settle_scene(env)
         observations = settle_return.observations
 
-        # start record env
-        self._start_manual_recording(
-            env,
-            prefix=f"episode_{global_episode_idx:04d}_seed_{seed}",
-        )
-
-        context = self._build_validator_context()
-
         # Tasks own operable identities; the context owns settled state.
-        operable_names = self._get_runtime_task().get_operable_scene_names()
-        if operable_names:
-            context.capture_init_states(env, operable_names)
-
+        composite = self._get_composite_task()
+        operable_names = (
+            list(
+                dict.fromkeys(
+                    name
+                    for step in composite.steps
+                    for name in step.task.get_operable_scene_names()
+                )
+            )
+            if composite is not None
+            else self._get_runtime_task().get_operable_scene_names()
+        )
         if template_seed is None:
             template_seed = seed
         if actor_description_seed is None:
             actor_description_seed = seed
+        validator, instruction_text, context = self._prepare_subtask(
+            env=env,
+            policy=policy,
+            operable_names=operable_names,
+            template_seed=template_seed,
+            actor_description_seed=actor_description_seed,
+        )
+        return (
+            observations,
+            operable_names,
+            validator,
+            instruction_text,
+            context,
+        )
+
+    def _prepare_subtask(
+        self,
+        *,
+        env: IsaacManagerBasedEnv,
+        policy: PolicyMixin,
+        operable_names: list[str],
+        template_seed: int,
+        actor_description_seed: int,
+        reset_policy: bool = True,
+    ) -> tuple[Validator, str | None, ValidatorContext]:
+        """Build fresh round state without resetting or settling the scene."""
+        context = self._build_validator_context()
+        if self._get_composite_task() is not None:
+            operable_names = (
+                self._get_runtime_task().get_operable_scene_names()
+            )
+        if operable_names:
+            context.capture_init_states(env, operable_names)
         instruction_text = self._build_policy_instruction(
             env=env,
             template_seed=template_seed,
@@ -912,17 +1184,77 @@ class Evaluator:
         )
         if instruction_text is not None:
             print(f"instruction: {instruction_text}")
-
         validator = self._get_runtime_task().build_validator(context=context)
         validator.reset()
+        if isinstance(validator, Validator):
+            validator.prepare(env)
+        if reset_policy:
+            policy.reset()
+        return validator, instruction_text, context
 
-        policy.reset()
-        return (
-            observations,
-            operable_names,
-            validator,
-            instruction_text,
-            context,
+    def _prepare_episode_monitor(
+        self,
+        env: IsaacManagerBasedEnv,
+        subtask_queue: list[dict[str, TargetRef]] | None,
+        context: ValidatorContext,
+    ) -> _EpisodeMonitor | None:
+        """Resolve the selected queue once, after the reset has bound roles."""
+        if not self.cfg.negative_validation:
+            return None
+        from robo_orchard_sim.task_components.validators import negative_scope
+
+        assert self._task is not None
+        composite = self._get_composite_task()
+        if composite is not None:
+            assert subtask_queue is not None
+            steps = [
+                (step.task, bindings)
+                for step, bindings in zip(
+                    composite.steps, subtask_queue, strict=True
+                )
+            ]
+        else:
+            if subtask_queue is None:
+                assert self._role_registry is not None
+                subtask_queue = [
+                    {
+                        role: (tuple(ref) if isinstance(ref, list) else ref)
+                        for role, ref in self._role_registry.bindings(
+                            0
+                        ).items()
+                        if isinstance(ref, TargetRef)
+                        or (
+                            isinstance(ref, list)
+                            and ref
+                            and all(
+                                isinstance(item, TargetRef) for item in ref
+                            )
+                        )
+                    }
+                ]
+            steps = [
+                (self._get_runtime_task(), bindings)
+                for bindings in subtask_queue
+            ]
+        scene = negative_scope.NegativeScopeScene.from_scene(
+            self._task.scene,
+            registry=self._asset_registry,
+            runtime_scene=env.scene,
+        )
+        scope = negative_scope.build_negative_scope(
+            scene=scene, steps=steps, standalone=composite is None
+        )
+        if scope is None:
+            return None
+        from robo_orchard_sim.task_components.validators import (
+            negative_validator,
+        )
+
+        monitor = negative_validator.NegativeValidator(scope, steps)
+        monitor.prepare(env, context)
+        return _EpisodeMonitor(
+            monitor,
+            tuple(permission is not None for permission in scope.permissions),
         )
 
     def _step_episode(
@@ -932,15 +1264,58 @@ class Evaluator:
         observations: dict[str, Any],
         validator: Validator,
         instruction_text: str | None,
-    ) -> tuple[int, str, ValidatorOutput]:
+        *,
+        subtask_queue: list[dict[str, TargetRef]] | None = None,
+        operable_names: list[str] | None = None,
+        template_seed: int = 0,
+        actor_description_seed: int = 0,
+        episode_number: int = 1,
+        monitoring: _EpisodeMonitor | None = None,
+    ) -> tuple[int, str, ValidatorOutput, bool]:
         stop_reason = "max_steps"
         steps = 0
+        composite = self._get_composite_task()
+        full_instruction_mode = (
+            composite is not None and self.cfg.instruction_mode == "full"
+        )
         fixed_horizon = validator.fixed_horizon
+        if subtask_queue is not None and fixed_horizon:
+            raise _UnsupportedSubtaskQueueError(
+                "num_rounds > 1 does not support fixed_horizon validators"
+            )
+        records = (
+            _new_subtask_records(
+                subtask_queue,
+                None if composite is not None else validator,
+                subtask_max_steps=self.cfg.subtask_max_steps,
+            )
+            if subtask_queue is not None
+            else None
+        )
+        criteria_by_subtask = (
+            [step.task.evaluation_criteria_names for step in composite.steps]
+            if composite is not None
+            else None
+        )
+        active_idx = 0
+        pending_actions = None
+        if records is not None:
+            if composite is not None:
+                _activate_subtask_record(records[0], validator)
+            records[0]["instruction"] = instruction_text
+            records[0]["start_step"] = 1
+            pending_actions = getattr(policy, "has_pending_actions", None)
+            if pending_actions is not None and not callable(pending_actions):
+                raise TypeError("has_pending_actions must be callable")
         policy_tag = self._resolve_policy_tag(policy)
         validator_output = ValidatorOutput(
             success=False,
             progress=0.0,
             metrics={},
+        )
+        positive_output = validator_output
+        record_manager = (
+            env.record_manager if self._recording_started else None
         )
         for step_idx in range(self.cfg.max_steps):
             policy_input = self._build_policy_input(
@@ -959,37 +1334,216 @@ class Evaluator:
                 action = embodiment.translate_joint_command_to_env_action(
                     action
                 )
-            step_return = env.step(action)
+            if record_manager is None:
+                recording_step = None
+                step_return = env.step(action)
+            else:
+                recording_step = env.step_count
+                step_return = env.step(action, record=False)
             observations = step_return.observations
-            validator_output = validator.evaluate(env, env_idx=0)
             steps = step_idx + 1
-            if step_idx % 50 == 0:
-                if policy_tag is None:
-                    print(
-                        f"[step={step_idx}] "
-                        f"validator_output={validator_output}"
+            reached_step_limit = steps >= self.cfg.max_steps
+            terminated = not fixed_horizon and self._extract_terminated(
+                step_return
+            )
+            truncated = not fixed_horizon and self._extract_truncated(
+                step_return
+            )
+            record = records[active_idx] if records is not None else None
+            subtask_exhausted = (
+                record is not None
+                and record.get("max_step") is not None
+                and steps - record["start_step"] + 1 >= record["max_step"]
+            )
+            draining = record is not None and record["success"]
+            monitor = (
+                monitoring.validator
+                if monitoring is not None and monitoring.applicable[active_idx]
+                else None
+            )
+            frame_report = None
+            if monitor is not None:
+                positive, events = monitor.evaluate(
+                    env, validator, action_step=steps
+                )
+                if not draining:
+                    positive_output = positive
+                    validator_output = adjudicate_negative_frame(
+                        positive,
+                        events,
+                        episode=episode_number,
+                        action_step=steps,
+                        subtask_index=record["index"]
+                        if record is not None
+                        else None,
+                        step_id=composite.steps[active_idx].id
+                        if composite is not None
+                        else None,
                     )
-                else:
-                    print(
-                        f"[{policy_tag}] [step={step_idx}] "
-                        f"validator_output={validator_output}"
+                    if validator_output.failed:
+                        validator_output = monitor.confirm_failure(
+                            validator_output, events[0]["reason"]
+                        )
+                    if events:
+                        frame_report = validator_output.metrics[
+                            "negative_validation"
+                        ]
+                        _log_negative_events(frame_report)
+            elif not draining:
+                validator_output = validator.evaluate(env, env_idx=0)
+                positive_output = validator_output
+            violation = frame_report is not None and frame_report["triggered"]
+            if not draining:
+                if record is not None and (
+                    validator_output.success
+                    or violation
+                    or terminated
+                    or truncated
+                    or reached_step_limit
+                    or subtask_exhausted
+                ):
+                    record["success"] = validator_output.success
+                    record["progress"] = (
+                        1.0
+                        if validator_output.success
+                        else validator_output.progress
+                    )
+                    record["metrics"] = deepcopy(validator_output.metrics)
+                    if violation:
+                        record["failed"] = True
+                        record["failure_reason"] = (
+                            validator_output.failure_reason
+                        )
+                    record["stage_scores"] = deepcopy(
+                        validator_output.stage_scores
+                    )
+                    record["checker_summary"] = (
+                        validator.metric_store.checker_summary()
+                        if validator.metric_store is not None
+                        else None
+                    )
+            if record is not None and not (monitor is not None and draining):
+                record["end_step"] = steps
+            if step_idx % 50 == 0:
+                tag = "" if policy_tag is None else f"[{policy_tag}] "
+                print(
+                    f"{tag}[step={step_idx}] "
+                    f"validator_output={positive_output}"
+                )
+
+            completed = validator_output.success
+            has_next = records is not None and active_idx + 1 < len(records)
+            if violation:
+                stop_reason = "negative_violation"
+            elif records is None and validator_output.failed:
+                validator_output = replace(validator_output, success=False)
+                stop_reason = "validator_failure"
+            elif not fixed_horizon:
+                if completed and not has_next:
+                    stop_reason = (
+                        "success"
+                        if records is None
+                        or all(record["success"] for record in records)
+                        else "subtasks_completed"
+                    )
+                elif terminated:
+                    stop_reason = "terminated"
+                elif truncated:
+                    stop_reason = "truncated"
+                elif (
+                    not reached_step_limit
+                    and subtask_exhausted
+                    and not has_next
+                ):
+                    stop_reason = "subtask_max_steps"
+
+            final = reached_step_limit or stop_reason != "max_steps"
+            if final:
+                if fixed_horizon and stop_reason == "max_steps":
+                    validator_output = validator.finalize()
+                if records is not None:
+                    validator_output = _aggregate_subtasks(
+                        records, criteria_by_subtask=criteria_by_subtask
                     )
 
-            if not fixed_horizon:
-                if validator_output.success:
-                    stop_reason = "success"
-                    break
-                if self._extract_terminated(step_return):
-                    stop_reason = "terminated"
-                    break
-                if self._extract_truncated(step_return):
-                    stop_reason = "truncated"
-                    break
+            frame_accepted = True
+            if record_manager is not None:
+                task_progress = float(validator_output.progress)
+                if records is not None and not final:
+                    task_progress = (
+                        sum(
+                            record["progress"]
+                            for record in records[:active_idx]
+                        )
+                        + (1.0 if completed else task_progress)
+                    ) / len(records)
+                step_data: dict[str, Any] = {
+                    "instruction": instruction_text or "",
+                    "task_progress": task_progress,
+                }
+                if frame_report is not None:
+                    step_data["negative_validation"] = (
+                        validator_output.metrics["negative_validation"]
+                    )
+                record_manager.update_step_user_data({"data": step_data})
+                frame_accepted = record_manager.record_step(
+                    observations, step_count=recording_step, final=final
+                )
+
+            if final:
+                return steps, stop_reason, validator_output, not frame_accepted
+
+            if not fixed_horizon and (completed or subtask_exhausted):
+                if (
+                    not full_instruction_mode
+                    and not subtask_exhausted
+                    and pending_actions is not None
+                    and pending_actions()
+                ):
+                    continue
+                assert records is not None
+                assert subtask_queue is not None
+                assert operable_names is not None
+                active_idx += 1
+                if composite is not None:
+                    self._active_step = composite.steps[active_idx]
+                    if (
+                        full_instruction_mode
+                        and not completed
+                        and subtask_exhausted
+                        and isinstance(policy, ChunkedPolicy)
+                    ):
+                        policy.clear_pending_actions()
+                self._bind_subtask_roles(subtask_queue[active_idx])
+                validator, instruction_text, _ = self._prepare_subtask(
+                    env=env,
+                    policy=policy,
+                    operable_names=operable_names,
+                    template_seed=template_seed,
+                    actor_description_seed=actor_description_seed,
+                    reset_policy=not full_instruction_mode,
+                )
+                if monitoring is not None:
+                    monitoring.validator.activate(active_idx, env, validator)
+                if validator.fixed_horizon:
+                    raise _UnsupportedSubtaskQueueError(
+                        "Composite/queue does not support "
+                        "fixed_horizon validators"
+                    )
+                if composite is not None:
+                    _activate_subtask_record(records[active_idx], validator)
+                records[active_idx]["start_step"] = steps + 1
+                records[active_idx]["instruction"] = instruction_text
+                validator_output = ValidatorOutput(False, 0.0, {})
 
         if fixed_horizon:
             validator_output = validator.finalize()
 
-        return steps, stop_reason, validator_output
+        if records is not None:
+            validator_output = _aggregate_subtasks(
+                records, criteria_by_subtask=criteria_by_subtask
+            )
+        return steps, stop_reason, validator_output, False
 
     def _build_policy_input(
         self,
@@ -1002,10 +1556,25 @@ class Evaluator:
         canonical = canonicalize_observations(
             observations=observations,
             instruction=instruction_text,
-            schema=self._task.embodiment.get_policy_binding_schema(),
+            schema=self._task.get_policy_binding_schema(),
+            timestamp_s=(
+                self._env.step_count * self._env.step_dt
+                if self._env is not None
+                else None
+            ),
+            control_dt_s=(
+                self._env.step_dt if self._env is not None else None
+            ),
         )
         self._validate_policy_input(policy=policy, canonical=canonical)
         return canonical
+
+    @staticmethod
+    def _get_policy_requirement(
+        policy: PolicyMixin,
+    ) -> PolicyRequirement | None:
+        policy_requirement = getattr(policy, "policy_requirement", None)
+        return policy_requirement() if callable(policy_requirement) else None
 
     @staticmethod
     def _validate_policy_input(
@@ -1013,11 +1582,7 @@ class Evaluator:
         policy: PolicyMixin,
         canonical: CanonicalPolicyInput,
     ) -> None:
-        policy_requirement = getattr(policy, "policy_requirement", None)
-        if not callable(policy_requirement):
-            return
-
-        requirement = policy_requirement()
+        requirement = Evaluator._get_policy_requirement(policy)
         if requirement is None:
             return
 
@@ -1037,6 +1602,41 @@ class Evaluator:
         template_seed: int | None = None,
         actor_description_seed: int | None = None,
     ) -> EpisodeResult:
+        subtask_queue = None
+        composite = self._get_composite_task()
+        if composite is not None:
+            if len(composite.steps) != self.cfg.num_rounds:
+                raise _UnsupportedSubtaskQueueError(
+                    "num_rounds differs from composite queue"
+                )
+            self._active_step = composite.steps[0]
+            subtask_queue = [
+                dict(step.role_bindings) for step in composite.steps
+            ]
+            if (
+                self.cfg.instruction_mode == "full"
+                and self.cfg.subtask_max_steps is not None
+                and any(
+                    budget is not None for budget in self.cfg.subtask_max_steps
+                )
+                and isinstance(policy, PendingActionsPolicy)
+                and not isinstance(policy, ChunkedPolicy)
+            ):
+                raise _UnsupportedSubtaskQueueError(
+                    "full mode with local budgets requires "
+                    "clear_pending_actions"
+                )
+        elif self.cfg.num_rounds > 1:
+            try:
+                subtask_queue = self._get_runtime_task().build_subtask_queue(
+                    seed, self.cfg.num_rounds
+                )
+            except NotImplementedError as exc:
+                raise _UnsupportedSubtaskQueueError(str(exc)) from exc
+        if template_seed is None:
+            template_seed = seed
+        if actor_description_seed is None:
+            actor_description_seed = seed
         (
             observations,
             operable_names,
@@ -1048,18 +1648,47 @@ class Evaluator:
             policy=policy,
             seed=seed,
             episode_idx=episode_idx,
-            global_episode_idx=global_episode_idx,
             template_seed=template_seed,
             actor_description_seed=actor_description_seed,
+            subtask_bindings=(
+                subtask_queue[0] if subtask_queue is not None else None
+            ),
         )
-        steps, stop_reason, validator_output = self._step_episode(
+        monitoring = self._prepare_episode_monitor(env, subtask_queue, context)
+        if monitoring is not None:
+            monitoring.validator.activate(0, env, validator)
+        if composite is not None:
+            context = self._build_validator_context()
+            context.capture_init_states(env, operable_names)
+        self._start_manual_recording(
+            env, prefix=f"episode_{global_episode_idx:04d}_seed_{seed}"
+        )
+        (
+            steps,
+            stop_reason,
+            validator_output,
+            terminal_frame_dropped,
+        ) = self._step_episode(
             env=env,
             policy=policy,
             observations=observations,
             validator=validator,
             instruction_text=instruction_text,
+            subtask_queue=subtask_queue,
+            operable_names=operable_names,
+            template_seed=template_seed,
+            actor_description_seed=actor_description_seed,
+            episode_number=global_episode_idx + 1,
+            monitoring=monitoring,
         )
 
+        replay_instruction = instruction_text
+        if composite is not None and self.cfg.instruction_mode == "subtask":
+            replay_instruction = "\n".join(
+                f"subtask_{record['index']}: {record['instruction']}"
+                for record in validator_output.metrics["subtasks"]
+                if record["end_step"] is not None and record["instruction"]
+            )
         if operable_names:
             context.capture_final_states(env, operable_names)
         self._record_episode_metadata(
@@ -1067,23 +1696,41 @@ class Evaluator:
             context,
             operable_names,
             validator_output,
-            instruction_text,
+            replay_instruction,
         )
 
+        if subtask_queue is not None:
+            checker_summary = {
+                "subtask_{}".format(record["index"]): deepcopy(
+                    record["checker_summary"]
+                )
+                for record in validator_output.metrics["subtasks"]
+            }
+        else:
+            checker_summary = (
+                validator.metric_store.checker_summary()
+                if validator.metric_store is not None
+                else None
+            )
+        metrics = validator_output.metrics
+        report = metrics.get("negative_validation")
+        if report is not None and not report["triggered"]:
+            print(
+                f"[negative_validation] episode={global_episode_idx + 1} "
+                "enabled=true triggered=false"
+            )
+        if terminal_frame_dropped:
+            metrics = {**metrics, "recording_error": "terminal_frame_dropped"}
         return EpisodeResult(
             seed=seed,
             success=validator_output.success,
             progress=validator_output.progress,
             steps=steps,
             stop_reason=stop_reason,
-            metrics=validator_output.metrics,
-            instruction=instruction_text or "",
+            metrics=metrics,
+            instruction=replay_instruction or "",
             stage_scores=dict(validator_output.stage_scores),
-            checker_summary=(
-                validator.metric_store.checker_summary()
-                if validator.metric_store is not None
-                else None
-            ),
+            checker_summary=checker_summary,
         )
 
 
@@ -1119,6 +1766,8 @@ class EvaluatorCfg(ClassConfig):
     task_name: str
     asset_root: str
     task_config_path: str | None = None
+    instruction_mode: InstructionMode | None = None
+    camera_mode: CameraMode = "native"
     enable_recording: bool = False
     num_record: int | None = None
     """Record only the first N episodes; None records every episode."""
@@ -1126,11 +1775,61 @@ class EvaluatorCfg(ClassConfig):
     launch: LaunchConfig = LaunchConfig()
     seed: int = 0
     episode_num: int = 1
+    num_rounds: int = Field(default=1, strict=True)
     swap: SwapConfig = SwapConfig()
     resample_on_skip: bool = True
     scene_seed_candidates: tuple[int, ...] | None = None
     max_steps: int = 1000
+    negative_validation: StrictBool = False
+    subtask_max_steps: (
+        list[Annotated[int, Field(strict=True)] | None] | None
+    ) = Field(default=None, strict=True)
+    """Optional per-round action limits; None entries use only max_steps."""
     max_settle_steps: int = 250
     settle_streak: int = 50
     snapshot_path: Path | None = None
     splits_path: Path | None = None
+
+    def save_evaluation_settings(self, config_dir: Path) -> None:
+        """Save the effective runtime options beside the task YAML copy."""
+        settings = {
+            "task_name": self.task_name,
+            "task_config_path": self.task_config_path,
+        }
+        if self.instruction_mode is not None:
+            settings["instruction_mode"] = self.instruction_mode
+        if self.camera_mode != "native":
+            settings["camera_mode"] = self.camera_mode
+        if self.negative_validation:
+            settings["negative_validation"] = True
+        config_dir.mkdir(parents=True, exist_ok=True)
+        (config_dir / "evaluation_settings.yaml").write_text(
+            yaml.safe_dump(settings, sort_keys=False), encoding="utf-8"
+        )
+
+    @model_validator(mode="before")
+    @classmethod
+    def resolve_round_count(cls, data):
+        """Distinguish omitted rounds from an explicit, inconsistent one."""
+        if isinstance(data, dict):
+            data = dict(data)
+            data["num_rounds"] = resolve_effective_rounds(
+                task_name=data.get("task_name"),
+                task_config_path=data.get("task_config_path"),
+                supplied="num_rounds" in data,
+                num_rounds=data.get("num_rounds"),
+            )
+        return data
+
+    @model_validator(mode="after")
+    def _validate_subtask_mode(self) -> EvaluatorCfg:
+        self.instruction_mode = resolve_instruction_mode(
+            task_name=self.task_name, instruction_mode=self.instruction_mode
+        )
+        validate_subtask_config(
+            num_rounds=self.num_rounds,
+            subtask_max_steps=self.subtask_max_steps,
+            swap_enabled=self.swap.enabled,
+            allow_single_subtask_budget=self.task_name == "composite",
+        )
+        return self

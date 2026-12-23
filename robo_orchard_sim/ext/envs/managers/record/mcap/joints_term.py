@@ -18,10 +18,6 @@ from typing import Any, Sequence
 
 import numpy as np
 from google.protobuf.timestamp_pb2 import Timestamp
-from robo_orchard_schemas.sensor_msgs.JointState_pb2 import (
-    JointState,
-    MultiJointStateStamped,
-)
 
 from robo_orchard_sim.ext.envs.env_base import IsaacEnvType_co
 from robo_orchard_sim.ext.envs.managers.record import (
@@ -51,6 +47,11 @@ class McapJointsTerm(
         All subclasses should implement this method to return the observation.
 
         """
+        from robo_orchard_schemas.sensor_msgs.JointState_pb2 import (
+            JointState,
+            MultiJointStateStamped,
+        )
+
         joint_pos = self._try_parse_joint_array(data, self._cfg.position_key)
         joint_vel = self._try_parse_joint_array(data, self._cfg.velocity_key)
         joint_eff = self._try_parse_joint_array(data, self._cfg.effort_key)

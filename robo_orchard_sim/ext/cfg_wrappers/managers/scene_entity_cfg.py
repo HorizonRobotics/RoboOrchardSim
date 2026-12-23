@@ -13,15 +13,25 @@
 # permissions and limitations under the License.
 # you may not use this file except in compliance with the License.
 
-from isaaclab.managers.scene_entity_cfg import (
-    SceneEntityCfg as _SceneEntityCfg,
-)
+from importlib import import_module
+from typing import TYPE_CHECKING
+
 from isaaclab.scene import InteractiveScene
 from robo_orchard_core.envs.managers.scene_entity_cfg import (
     SceneEntityCfg as OrchardSceneEntityCfg,
 )
 
 from robo_orchard_sim.utils.config import isaac_configclass2pydantic
+
+if TYPE_CHECKING:
+    from isaaclab.managers.scene_entity_cfg import (
+        SceneEntityCfg as _SceneEntityCfg,
+    )
+else:
+    import_module("isaaclab.envs")
+    _SceneEntityCfg = import_module(
+        "isaaclab.managers.scene_entity_cfg"
+    ).SceneEntityCfg
 
 
 class SceneEntityCfg(

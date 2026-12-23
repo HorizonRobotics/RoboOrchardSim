@@ -26,6 +26,7 @@ from robo_orchard_sim.task_components.instructions.base import (
     InstructionAttributeName,
     InstructionRenderError,
     InstructionWrapper,
+    LiteralInstruction,
 )
 from robo_orchard_sim.task_components.instructions.registry import (
     get_instruction_template,
@@ -90,9 +91,12 @@ def counterfactual_condition_for_task(
     task: Any,
 ) -> CounterfactualCondition | None:
     """Return the condition encoded by a task's instruction template."""
-    if not isinstance(task.instruction, InstructionWrapper):
+    instruction = task.instruction
+    if not isinstance(instruction, InstructionWrapper) or isinstance(
+        instruction, LiteralInstruction
+    ):
         return None
-    return counterfactual_condition_from_template(task.instruction.template)
+    return counterfactual_condition_from_template(instruction.template)
 
 
 @dataclass(frozen=True, slots=True)
@@ -267,12 +271,7 @@ def resolve_instruction_assets(
     resolver: "AssetResolver | None",
 ) -> dict[str, RigidObjectSpec]:
     """Resolve non-spawned rigid actors needed by the task instruction."""
-    instruction = task.instruction
-    if (
-        instruction is None
-        or counterfactual_condition_from_template(instruction.template)
-        != "absent_object"
-    ):
+    if counterfactual_condition_for_task(task) != "absent_object":
         return {}
     if resolver is None:
         raise ValueError(
@@ -297,7 +296,7 @@ def resolve_instruction_assets(
 
     actor_spec = resolver.resolve_absent_referent(
         present_uuids=list(dict.fromkeys(present_uuids)),
-        rule=AbsentObjectRule.from_instruction(instruction),
+        rule=AbsentObjectRule.from_instruction(task.instruction),
     )
     if not isinstance(actor_spec, RigidObjectSpec):
         raise TypeError(

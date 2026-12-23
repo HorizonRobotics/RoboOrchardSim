@@ -6,6 +6,10 @@ scene:
   render_fps: 30
   step_fps: 30
 
+record:
+  image_fps: 30
+  data_fps: 30
+
 embodiment:
   type: panda_droid
   initial_pos: [0.0, 0.0, 0.0]
@@ -24,6 +28,9 @@ instruction:
 
 task:
   params:
+    camera_reset:
+      enable: false
+      preset: default_camera_pose
     pose_reset:
       mode: random_non_overlap
       min_separation: 0.03

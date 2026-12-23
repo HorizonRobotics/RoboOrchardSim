@@ -16,8 +16,17 @@
 
 """Behavioral tests for task selection over shared scene metrics."""
 
-import pytest
+from types import SimpleNamespace
 
+import pytest
+import torch
+
+from robo_orchard_sim.orchard_env.task_templates.exclusion_score import (
+    ExclusionValidator,
+)
+from robo_orchard_sim.orchard_env.task_templates.sorting_score import (
+    SortingValidator,
+)
 from robo_orchard_sim.task_components.role_registry import (
     RoleRegistry,
     TargetRef,
@@ -35,6 +44,9 @@ from robo_orchard_sim.task_components.validators.metrics import (
     DwellMetricSelector,
     MetricStore,
     SceneMetrics,
+)
+from robo_orchard_sim.task_components.validators.physical_entity import (
+    SceneJointKey,
 )
 from robo_orchard_sim.task_components.validators.role_scope import RoleScope
 
@@ -318,3 +330,150 @@ def test_validator_independent_state_reset_clears_history_and_dwell():
         )
         for output in [before_reset, after_reset]
     ] == [(False, True, True), (False, False, False)]
+
+
+@pytest.mark.parametrize(
+    ("receiver", "moving", "contact", "geometry", "expected"),
+    [
+        pytest.param("tray", "item", False, True, True, id="moving-item"),
+        pytest.param("tray", "tray", False, True, True, id="moving-receiver"),
+        pytest.param("tray", None, False, False, True, id="outside-height"),
+        pytest.param("tray", None, True, True, False, id="touching-not-held"),
+        pytest.param("tray", None, None, True, True, id="missing-contact"),
+        pytest.param(None, None, False, True, False, id="outside-xy"),
+        pytest.param(
+            "other_tray", None, False, True, False, id="wrong-receiver"
+        ),
+    ],
+)
+def test_sorting_score_rigid_placement_matches_release_gate(
+    receiver, moving, contact, geometry, expected
+):
+    context = ValidatorContext(robot=None, role_registry=RoleRegistry(1))
+    validator = SortingValidator(
+        (("item", "tray"), ("other_item", "other_tray")), context=context
+    )
+    validator.metric_store.update(
+        SceneMetrics(
+            unary={
+                "stationary": {
+                    entity: entity != moving
+                    for entity in ("item", "tray", "other_tray")
+                },
+                "contacted": {} if contact is None else {"item": contact},
+                "grasped": {"item": False},
+            },
+            binary={
+                "within_xy": {
+                    ("item", candidate): receiver == candidate
+                    for candidate in ("tray", "other_tray")
+                },
+                "placement_geometry": {("item", "tray"): geometry},
+            },
+        )
+    )
+
+    reached = validator.score(None).metrics["criteria_reached"]
+    assert reached["item"] is expected
+
+
+@pytest.fixture
+def drawer_env():
+    names = ("top", "middle", "bottom")
+
+    def find_joints(pattern):
+        return (
+            [names.index(pattern)] if pattern in names else [],
+            [pattern] if pattern in names else [],
+        )
+
+    drawer = SimpleNamespace(
+        cfg=SimpleNamespace(joint_operations=()),
+        find_joints=find_joints,
+        data=SimpleNamespace(
+            joint_pos=torch.zeros((1, 3), dtype=torch.float32),
+            joint_pos_limits=torch.tensor([[[0.0, 0.2]] * 3]),
+        ),
+    )
+    return SimpleNamespace(scene={"objects/drawer": drawer})
+
+
+def test_exclusion_joint_goals_reached_out_of_order_use_current_state(
+    drawer_env,
+):
+    scene_name = "objects/drawer"
+    validator = ExclusionValidator(
+        (),
+        (),
+        joint_goals={
+            SceneJointKey(scene_name, name): (0.1, 0.2)
+            for name in ("top", "middle")
+        },
+        excluded_joints={SceneJointKey(scene_name, "bottom"): (-0.01, 0.01)},
+        context=ValidatorContext(robot=None, role_registry=RoleRegistry()),
+    )
+    validator.reset()
+    validator.prepare(drawer_env)
+    positions = drawer_env.scene[scene_name].data.joint_pos[0]
+    trace = []
+    for top, middle in (
+        (0.0, 0.15),
+        (0.15, 0.15),
+        (0.15, 0.0),
+        (0.15, 0.15),
+    ):
+        positions[0], positions[1] = top, middle
+        output = validator.evaluate(drawer_env)
+        trace.append((output.success, output.failed, output.progress))
+
+    assert trace == [
+        (False, False, 0.5),
+        (True, False, 1.0),
+        (False, False, 0.5),
+        (True, False, 1.0),
+    ]
+
+
+@pytest.mark.parametrize("role", ["goal", "exclude"])
+@pytest.mark.parametrize("outside", [False, True])
+@pytest.mark.parametrize(
+    ("endpoint", "outward"), [(0.12, 0.0), (0.2, 1.0)], ids=["lower", "upper"]
+)
+def test_exclusion_joint_range_includes_float32_endpoint(
+    drawer_env, role, outside, endpoint, outward
+):
+    scene_name = "objects/drawer"
+    top = SceneJointKey(scene_name, "top")
+    bottom = SceneJointKey(scene_name, "bottom")
+    bounds = (0.12, 0.2)
+    validator = ExclusionValidator(
+        (),
+        (),
+        joint_goals={top: bounds},
+        excluded_joints={bottom: bounds} if role == "exclude" else {},
+        context=ValidatorContext(robot=None, role_registry=RoleRegistry()),
+    )
+    positions = drawer_env.scene[scene_name].data.joint_pos[0]
+    positions[0] = 0.15
+    position = positions.new_tensor(endpoint)
+    if outside:
+        position = torch.nextafter(position, positions.new_tensor(outward))
+    positions[0 if role == "goal" else 2] = position
+
+    output = validator.evaluate(drawer_env)
+
+    assert (output.success, output.failed) == (
+        not outside,
+        outside and role == "exclude",
+    )
+
+
+def test_exclusion_missing_explicit_joint_raises_binding_error(drawer_env):
+    validator = ExclusionValidator(
+        (),
+        (),
+        joint_goals={SceneJointKey("objects/drawer", "missing"): (0.1, 0.2)},
+        context=ValidatorContext(robot=None, role_registry=RoleRegistry()),
+    )
+    with pytest.raises(ValueError, match="missing.*objects/drawer"):
+        validator.evaluate(drawer_env)

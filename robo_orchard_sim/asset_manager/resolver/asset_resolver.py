@@ -267,6 +267,11 @@ class AssetResolver:
         self._rng = rng or np.random.default_rng()
         self._active_snapshot = active_snapshot
 
+    @property
+    def registry(self) -> AssetRegistry:
+        """Return the registry used for this resolver context."""
+        return self._registry
+
     def sample_without_replacement(
         self,
         candidates: Sequence[T],

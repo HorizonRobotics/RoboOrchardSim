@@ -2,11 +2,72 @@
 
 ## Project Structure & Module Organization
 
-Core code lives in `robo_orchard_sim/`: `orchard_env/` builds environments,
-`benchmark/` registers tasks, `models/` defines assets and robots,
-`envs/managers/` handles runtime managers, and `viz/` contains display helpers.
-Tests live in `tests/python/`, examples in `examples/`, developer scripts in
-`scm/`, and longer internal notes in `agent_docs/`.
+Core Python code lives in `robo_orchard_sim/`:
+
+- `orchard_env/`: scene, embodiment, asset, layout, and task-template
+  abstractions, composed into Isaac environment configurations.
+- `benchmark/`: registered task definitions, default YAML configurations, and
+  task-specific synthesis action plans.
+- `asset_manager/`: asset metadata, indexing, filtering, sampling, resolution,
+  snapshots, and dataset splits.
+- `task_components/`: reusable instructions, role binding/selection, atomic
+  action executors, trajectory generation, and task validators.
+- `pipeline/`: data-synthesis runners and policy-evaluation workflows,
+  including distributed evaluation, recording orchestration, and results.
+- `policy/`: model adapters, remote policy clients, observation
+  canonicalization, and action-layout handling.
+- `contracts/`: shared joint-command, policy-binding, and articulated-operation
+  data contracts used across modules.
+- `controllers/`: differential IK control and cuRobo motion planning.
+- `ext/`: Isaac-facing configuration wrappers, environment/runtime managers,
+  asset and sensor implementations, and simulation extensions.
+- `launcher.py`: Isaac application startup and lifecycle helpers.
+- `utils/` and `viz/`: shared configuration/USD/environment utilities and
+  Jupyter viewport/virtual-display helpers.
+
+Other repository entry points:
+
+- `examples/manipulation-app/`: environment, synthesis, and evaluation scripts
+  and example configurations; `scripts/scm/` contains batch-synthesis tooling.
+  `examples/isaac/` contains launcher examples.
+- `robo_orchard_sim_supervisor/`: model connection, readiness checks,
+  evaluation supervision, recovery, and score reporting.
+- `tests/python/`: simulation, pipeline, and policy tests; Isaac-dependent
+  tests live under `robo_orchard_sim_ut/`. `tests/agent/` tests agent tooling.
+  The supervisor package has its own `tests/` directory.
+- `tools/`: asset labelling and recording conversion/visualization tools.
+  `scm/`: environment preparation, dependency constraints, and quality checks.
+- `docker/`: simulation container build and launch configuration.
+- `docs/`: tutorials and release notes; `.agents/references/` contains module
+  guides, `.agents/skills/` contains reusable agent workflows, and `agent_docs/`
+  holds local design notes.
+
+## Module Guides
+
+- Before reading or modifying `robo_orchard_sim/benchmark/`, read the
+  [Benchmark module guide](.agents/references/benchmark.md) for its purpose,
+  development workflow, dependencies, and validation entry points.
+- Before reading or modifying `robo_orchard_sim/orchard_env/`, read the
+  [Orchard environment guide](.agents/references/orchard_env.md) for its
+  architecture, reuse paths, extension workflows, and validation entry points.
+- Before reading or modifying `robo_orchard_sim/task_components/`, read the
+  [Task components guide](.agents/references/task_components.md) for shared
+  instruction, action, and validation mechanisms and their extension paths.
+- Before reading or modifying `robo_orchard_sim/asset_manager/`, read the
+  [Asset manager guide](.agents/references/asset_manager.md) for indexing,
+  resolution, splits/snapshots, and extension workflows.
+- Before reading or modifying `robo_orchard_sim/contracts/`, read the
+  [Contracts guide](.agents/references/contracts.md) for shared payloads,
+  producer/consumer boundaries, and compatibility requirements.
+- Before reading or modifying `robo_orchard_sim/controllers/`, read the
+  [Controllers guide](.agents/references/controllers.md) for IK/planning
+  interfaces, frame conventions, and robot integration.
+- Before reading or modifying `robo_orchard_sim/ext/`, read the
+  [Isaac runtime extensions guide](.agents/references/ext.md) for runtime
+  terms, assets, recording, and lifecycle requirements.
+- Before reading or modifying `robo_orchard_sim/pipeline/`, read the
+  [Pipeline guide](.agents/references/pipeline.md) for episode orchestration,
+  batch/shard execution, results, and runtime ownership.
 
 ## Build, Test, and Development Commands
 
@@ -100,8 +161,27 @@ Any of the following requires an immediate fix before merging:
 
 ## Commit & Pull Request Guidelines
 
-Recent history uses Conventional Commit style, for example `feat: ...` and
-`chore(docs): ...`. Prefer `type(scope): short summary` when a scope is useful.
-Pull requests should describe user-visible impact, list the commands you ran,
-and link related issues or design notes. Include screenshots only for
-visualization-facing changes.
+Before committing, run `pre-commit run --files <changed-files>` and review any
+automatic fixes. The [pre-commit configuration](.pre-commit-config.yaml) checks
+trailing whitespace, added files over 1024 KB, merge-conflict markers, Python
+Ruff lint/format, notebook outputs, and Python license headers, with configured
+file-type filters and exclusions. Resolve failures before committing.
+
+Commit titles and PR/MR titles must follow the same requirements:
+
+- Follow `type(scope): Description`, with parentheses around the scope and
+  a description starting with an uppercase ASCII letter (`A-Z`).
+- Use one of `feat`, `fix`, `bugfix`, `docs`, `style`, `refactor`, `perf`,
+  `test`, `chore`, or `scm` as the type.
+- Be at most 180 characters long.
+
+Example: `feat(sim): Add remote Jenkins MR validation`.
+
+Remote PR/MR lint installs the development tools with `make dev-env` and runs
+`make check-lint`. On GitLab `MERGE` events targeting `master`, CI validates
+the MR title against the requirements above. Pre-commit does not enforce
+commit titles; ensure they comply before committing.
+
+PR/MR descriptions should explain user-visible impact, list validation commands
+and results, and link related issues or design notes. Include screenshots only
+for visualization-facing changes.

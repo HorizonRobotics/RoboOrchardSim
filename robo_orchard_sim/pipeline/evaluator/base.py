@@ -17,12 +17,16 @@
 """Shared evaluator result and configuration models."""
 
 from __future__ import annotations
-from dataclasses import asdict, dataclass, field
-from typing import TYPE_CHECKING, Any
+from copy import deepcopy
+from dataclasses import asdict, dataclass, field, replace
+from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
     from robo_orchard_sim.pipeline.evaluator.distributed.sharding import (
         EvaluationShard,
+    )
+    from robo_orchard_sim.task_components.validators.base import (
+        ValidatorOutput,
     )
 
 __all__ = [
@@ -36,9 +40,121 @@ __all__ = [
     "ShardSummary",
     "TaskSummary",
     "EvaluationSummary",
+    "adjudicate_negative_frame",
+    "validate_subtask_config",
+    "resolve_effective_rounds",
+    "InstructionMode",
+    "resolve_instruction_mode",
 ]
 
 RESAMPLE_ATTEMPT_MULTIPLIER = 3
+InstructionMode = Literal["full", "subtask"]
+
+
+def adjudicate_negative_frame(
+    positive: ValidatorOutput,
+    candidates: list[dict[str, Any]],
+    *,
+    episode: int,
+    action_step: int,
+    subtask_index: int | None,
+    step_id: str | None,
+) -> ValidatorOutput:
+    """Freeze the decision for one monitored, not-yet-completed leaf."""
+    events = [
+        {
+            **deepcopy(event),
+            "env_idx": 0,
+            "episode": episode,
+            "action_step": action_step,
+            "subtask_index": subtask_index,
+            "step_id": step_id,
+            **(
+                {"suppressed_by": "same_step_success"}
+                if positive.success
+                else {}
+            ),
+        }
+        for event in candidates
+    ]
+    failed = bool(events) and not positive.success
+    reason = events[0]["reason"] if failed else None
+    report = {
+        "enabled": True,
+        "triggered": failed,
+        "failure_reason": reason,
+        "violations": events if failed else [],
+        "diagnostics": events if positive.success else [],
+    }
+    snapshot = deepcopy(positive) if events else positive
+    return replace(
+        snapshot,
+        metrics={**snapshot.metrics, "negative_validation": report},
+        failed=failed,
+        failure_reason=reason,
+    )
+
+
+def resolve_instruction_mode(
+    *, task_name: str, instruction_mode: str | None
+) -> InstructionMode | None:
+    """Resolve composite wording without accepting modes on other tasks."""
+    if task_name != "composite":
+        if instruction_mode is not None:
+            raise ValueError("instruction_mode requires a composite task")
+        return None
+    if instruction_mode is None:
+        return "full"
+    if instruction_mode not in ("full", "subtask"):
+        raise ValueError("instruction_mode must be full or subtask")
+    return instruction_mode
+
+
+def resolve_effective_rounds(
+    *, task_name, task_config_path, supplied, num_rounds
+) -> int:
+    """Resolve static queue length before validating per-step budgets."""
+    if supplied and (type(num_rounds) is not int or num_rounds < 1):
+        raise ValueError("num_rounds must be a positive integer")
+    if task_name != "composite":
+        return num_rounds if supplied else 1
+    if not task_config_path:
+        raise ValueError("composite requires task_config_path")
+    from robo_orchard_sim.benchmark.composite.config import (
+        load_composite_params,
+    )
+
+    count = len(load_composite_params(task_config_path).subtask_queue)
+    if supplied and num_rounds != count:
+        raise ValueError("num_rounds must equal composite queue length")
+    return count
+
+
+def validate_subtask_config(
+    *,
+    num_rounds: int,
+    subtask_max_steps: list[int | None] | None,
+    swap_enabled: bool,
+    allow_single_subtask_budget: bool = False,
+) -> None:
+    """Validate shared subtask constraints for dispatch and execution."""
+    if type(num_rounds) is not int or num_rounds < 1:
+        raise ValueError("num_rounds must be a positive integer")
+    if subtask_max_steps is not None:
+        if not isinstance(subtask_max_steps, list) or any(
+            max_step is not None
+            and (type(max_step) is not int or max_step < 1)
+            for max_step in subtask_max_steps
+        ):
+            raise ValueError(
+                "subtask_max_steps must be a list of positive integers or null"
+            )
+        if num_rounds == 1 and not allow_single_subtask_budget:
+            raise ValueError("subtask_max_steps requires num_rounds > 1")
+        if len(subtask_max_steps) != num_rounds:
+            raise ValueError("subtask_max_steps length must equal num_rounds")
+    if num_rounds > 1 and swap_enabled:
+        raise ValueError("num_rounds > 1 does not support swap")
 
 
 @dataclass

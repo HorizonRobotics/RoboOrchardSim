@@ -42,8 +42,48 @@ from robo_orchard_sim.ext.models.sensors.camera import (
     CameraOffset,
     FisheyeCameraCfg,
     PinholeCameraCfg,
+    SemanticCameraCfg,
 )
 from robo_orchard_sim.sim_ctx import SimulationContextManager
+
+
+@pytest.mark.parametrize("cfg_type", [CameraCfg, SemanticCameraCfg])
+@pytest.mark.parametrize("operation", ["dict", "json", "copy", "legacy"])
+def test_camera_cfg_mount_type_round_trip_preserves_installation(
+    cfg_type, operation
+):
+    config = cfg_type(
+        class_type=Camera,
+        prim_path="/World/Camera",
+        width=64,
+        height=64,
+        mount_type="wrist",
+    )
+    if operation == "dict":
+        restored = cfg_type.from_dict(config.to_dict())
+    elif operation == "json":
+        restored = cfg_type.model_validate_json(config.model_dump_json())
+    elif operation == "copy":
+        restored = config.model_copy(deep=True)
+    else:
+        payload = config.to_dict()
+        payload.pop("mount_type")
+        restored = cfg_type.from_dict(payload)
+
+    assert restored.mount_type == (
+        "external" if operation == "legacy" else "wrist"
+    )
+
+
+def test_camera_cfg_unknown_mount_type_raises_value_error():
+    with pytest.raises(ValueError, match="mount_type"):
+        CameraCfg(
+            class_type=Camera,
+            prim_path="/World/Camera",
+            width=64,
+            height=64,
+            mount_type="unknown",
+        )
 
 
 class TestCameraOffsetConfig:

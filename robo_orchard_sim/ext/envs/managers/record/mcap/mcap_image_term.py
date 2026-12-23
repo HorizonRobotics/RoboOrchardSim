@@ -18,8 +18,6 @@ from typing import Any, Literal, Sequence, cast
 
 import cv2
 import numpy as np
-from foxglove_schemas_protobuf.CameraCalibration_pb2 import CameraCalibration
-from foxglove_schemas_protobuf.CompressedImage_pb2 import CompressedImage
 from google.protobuf.timestamp_pb2 import Timestamp
 from robo_orchard_core.datatypes.camera_data import BatchCameraData
 
@@ -102,6 +100,10 @@ class McapImageTerm(
         self, image_data: dict[str, Any | dict[str, Any]], ts: Timestamp
     ) -> ReturnType:
         """Record RGB image data."""
+        from foxglove_schemas_protobuf.CompressedImage_pb2 import (
+            CompressedImage,
+        )
+
         image = (
             self._get_camera_data(image_data, "rgb").sensor_data.cpu().numpy()
         )
@@ -131,6 +133,10 @@ class McapImageTerm(
         self, image_data: dict[str, Any | dict[str, Any]], ts: Timestamp
     ) -> ReturnType:
         """Record depth image data."""
+        from foxglove_schemas_protobuf.CompressedImage_pb2 import (
+            CompressedImage,
+        )
+
         image = (
             self._get_camera_data(image_data, "depth")
             .sensor_data.cpu()
@@ -170,6 +176,10 @@ class McapImageTerm(
         self, image_data: dict[str, Any | dict[str, Any]], ts: Timestamp
     ) -> ReturnType:
         """Record colorized depth image data."""
+        from foxglove_schemas_protobuf.CompressedImage_pb2 import (
+            CompressedImage,
+        )
+
         image = (
             self._get_camera_data(image_data, "depth")
             .sensor_data.cpu()
@@ -242,6 +252,10 @@ class McapImageTerm(
         frame_id: str,
         ts: Timestamp,
     ):
+        from foxglove_schemas_protobuf.CameraCalibration_pb2 import (
+            CameraCalibration,
+        )
+
         height, width = image_shape
         d_param = np.zeros(5)
 

@@ -108,6 +108,9 @@ class AssetFilter:
     empty ``tags`` frozenset means "no tag constraint".
 
     ``exclude_categories`` removes assets whose category is in the set.
+
+    ``single_color`` requires exactly one non-empty color label; missing
+    colors and multi-color assets are rejected.
     """
 
     tags: frozenset[str] = field(default_factory=frozenset)
@@ -123,6 +126,7 @@ class AssetFilter:
     # benchmark-injected uuid sets
     only_in: frozenset[str] | None = None
     exclude: frozenset[str] = field(default_factory=frozenset)
+    single_color: bool = False
 
     def __post_init__(self) -> None:
         # Accept list/tuple/set for convenience; normalize to frozenset.
@@ -166,6 +170,8 @@ class AssetFilter:
             parts.append(f"only_in=<{len(self.only_in)} uuids>")
         if self.exclude:
             parts.append(f"exclude=<{len(self.exclude)} uuids>")
+        if self.single_color:
+            parts.append("single_color=True")
         return f"AssetFilter({', '.join(parts)})"
 
     def matches(self, meta: AssetMeta) -> bool:
@@ -179,6 +185,12 @@ class AssetFilter:
         if self.category is not None and meta.category != self.category:
             return False
         if meta.category in self.exclude_categories:
+            return False
+        if self.single_color and (
+            not meta.color
+            or len(meta.color) != 1
+            or not next(iter(meta.color)).strip()
+        ):
             return False
         if self.color is not None and (
             meta.color is None or self.color not in meta.color

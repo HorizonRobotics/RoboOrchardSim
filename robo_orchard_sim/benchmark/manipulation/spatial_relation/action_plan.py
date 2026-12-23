@@ -50,11 +50,19 @@ def build_task_atomic_action_plan(
     role_registry: RoleRegistry | None = None,
 ) -> list[BaseExecutorCfg]:
     """Pick and lift the sampled target, matching synthesis validation."""
-    pick_obj = (
-        orchard_env.task.get_role_candidates("pick")[0].scene_name
-        if role_registry is None
-        else role_registry.resolve_one("pick").scene_name
-    )
+    if role_registry is None:
+        task = orchard_env.task
+        pick_obj = (
+            task.valid_logic_targets[0]
+            if hasattr(task, "valid_logic_targets")
+            else task.get_role_candidates("pick")[0].scene_name
+        )
+    else:
+        pick_obj = (
+            role_registry.resolve("pick")[0]
+            if isinstance(role_registry.resolve("pick"), list)
+            else role_registry.resolve("pick")
+        ).scene_name
     robot_name = orchard_env.embodiment.name
     if robot_name in _DUALARM_PIPER_ROBOT_NAMES:
         return _build_dualarm_piper_action_plan(orchard_env, pick_obj=pick_obj)

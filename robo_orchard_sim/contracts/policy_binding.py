@@ -79,3 +79,5 @@ class CanonicalPolicyInput(BaseModel):
     cameras: dict[str, dict[str, Any]] = Field(default_factory=dict)
     manipulators: dict[str, dict[str, Any]] = Field(default_factory=dict)
     action_layout: Any | None = None
+    timestamp_s: float | None = None
+    control_dt_s: float | None = None

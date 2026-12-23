@@ -1,0 +1,41 @@
+# Run from the sim repository root:
+#   python3 examples/manipulation-app/scripts/eval_policy.py \
+#       --eval-config examples/manipulation-app/configs/atomic.yaml \
+#       --output-dir eval_result/atomic_eval \
+#       --gpus 0,1,2,3
+policy:
+  model_type: server
+  model_yaml: robo_orchard_sim/policy/configs/server.yaml
+
+defaults:
+  asset_root: ${ORCHARD_ASSET}/OBJECTS_v05
+  splits: ${ORCHARD_ASSET}/OBJECTS_v05/splits/panda_droid_split_v05.yaml
+  seeds_file: ${ORCHARD_ASSET}/OBJECTS_v05/splits/instructmove-0.5_seed_file.json
+  episode_num: 50
+  max_steps: 300
+  negative_validation: true
+
+tasks:
+  pick_color_direct:
+    task_type: pick_attribute
+    yaml: robo_orchard_sim/benchmark/manipulation/semantic_pick/configs/pick_color_direct.yaml
+    split_type: unseen_instance
+    max_steps: 200
+
+  pick_category_direct:
+    task_type: pick_category
+    yaml: robo_orchard_sim/benchmark/manipulation/semantic_pick/configs/pick_category_direct.yaml
+    split_type: unseen_instance
+    max_steps: 200
+
+  spatial_directions_direct:
+    task_type: spatial_directions
+    yaml: robo_orchard_sim/benchmark/manipulation/spatial_relation/configs/spatial_directions_direct.yaml
+    split_type: unseen_instance
+    max_steps: 200
+
+  place_a2b_direct:
+    task_type: place_a2b
+    yaml: robo_orchard_sim/benchmark/manipulation/place_a2b/configs/place_a2b_direct.yaml
+    split_type: unseen_instance
+    max_steps: 300

@@ -28,6 +28,9 @@ from robo_orchard_sim.task_components.validators.context import (
 )
 from robo_orchard_sim.task_components.validators.counterfactual import (
     CounterfactualSpec,
+    CounterfactualStageRelationSelector,
+    CounterfactualStageSpec,
+    CounterfactualStageTracker,
     CounterfactualValidator,
 )
 from robo_orchard_sim.task_components.validators.metrics import (
@@ -36,6 +39,76 @@ from robo_orchard_sim.task_components.validators.metrics import (
     SceneMetrics,
 )
 from robo_orchard_sim.task_components.validators.role_scope import RoleScope
+
+
+@pytest.mark.parametrize(
+    "frames,expected",
+    [
+        (
+            [("apple", "basket", True, True)] * 2,
+            [False, True],
+        ),
+        (
+            [("apple", "basket", True, True), ("mug", "basket", True, True)],
+            [False, False],
+        ),
+        (
+            [("apple", "basket", True, True), ("apple", "tray", True, True)],
+            [False, False],
+        ),
+        (
+            [
+                ("apple", "basket", False, True),
+                ("apple", "basket", True, True),
+            ],
+            [False, False],
+        ),
+        (
+            [
+                ("apple", "basket", True, False),
+                ("apple", "basket", True, True),
+            ],
+            [False, False],
+        ),
+    ],
+)
+def test_counterfactual_placement_dwell_requires_same_released_stationary_pair(
+    frames, expected
+):
+    store = MetricStore(
+        RoleScope.from_role_members(
+            {"pick": ("apple", "mug"), "place": ("basket", "tray")}
+        )
+    )
+    selector = CounterfactualStageRelationSelector(
+        tracker=CounterfactualStageTracker(
+            metric_store=store,
+            role_id="pick",
+            stages=(CounterfactualStageSpec("lift", ("lifted",)),),
+        ),
+        completed_stage="lift",
+        object_role="place",
+        relation_metric="placement_geometry",
+        subject_metrics=("stationary",),
+        global_metrics=("gripper_open",),
+        dwell_steps=2,
+    )
+    results = []
+    for subject, receiver, stationary, released in frames:
+        store.update(
+            SceneMetrics(
+                unary={
+                    "lifted": {"apple": True, "mug": True},
+                    "stationary": {subject: stationary},
+                },
+                binary={"placement_geometry": {(subject, receiver): True}},
+                global_values={"gripper_open": released},
+            )
+        )
+        results.append((selector(None), selector(None)))
+    assert results == [(value, value) for value in expected]
+    selector.reset()
+    assert not selector(None)
 
 
 class _FlagChecker:

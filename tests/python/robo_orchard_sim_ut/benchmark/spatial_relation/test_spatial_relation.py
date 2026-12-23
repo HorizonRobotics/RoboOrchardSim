@@ -16,13 +16,16 @@ once and then each variant's own claim about its targets.
 
 from __future__ import annotations
 import json
-from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 
+from robo_orchard_sim.benchmark import (
+    build_task,
+    build_task_atomic_action_plan,
+)
 from robo_orchard_sim.benchmark.manipulation.spatial_relation.spatial_relation_env import (  # noqa: E501
     SpatialDirectionsTaskDefinition,
     SpatialNearFarTaskDefinition,
@@ -37,6 +40,13 @@ from robo_orchard_sim.orchard_env.task_templates.spatial_task import (
 from robo_orchard_sim.task_components.role_registry import (
     RoleRegistry,
     TargetRef,
+)
+from robo_orchard_sim.task_components.trajs_gen.executors import (
+    MoveExecutorCfg,
+    PickExecutorCfg,
+)
+from robo_orchard_sim.task_components.trajs_gen.pose_generator import (
+    MoveByDisplacementCfg,
 )
 from robo_orchard_sim.task_components.validators.context import (
     ValidatorContext,
@@ -151,18 +161,8 @@ def _make_resolver(tmp_path: Path):
     return resolver
 
 
-@contextmanager
-def _patched_build(cls):
-    with (
-        patch.object(cls, "resolve_scene", return_value=MagicMock()),
-        patch.object(cls, "resolve_embodiment", return_value=MagicMock()),
-        patch("robo_orchard_sim.orchard_env.orchard_env.OrchardEnv") as orch,
-    ):
-        yield orch
-
-
 def _build_task(cls, tmp_path: Path):
-    return cls.build(resolver=_make_resolver(tmp_path)).task
+    return build_task(cls.namespace, resolver=_make_resolver(tmp_path)).task
 
 
 def _fake_env(task):
@@ -239,12 +239,28 @@ def test_spatial_task_build_resolves_singleton_and_group_scene_names(
 
 
 @pytest.mark.parametrize("cls,keys", _VARIANTS)
-def test_build_takes_the_non_layout_path(cls, keys, tmp_path):
-    """A spatial-relation env carries no layout builder."""
+def test_spatial_action_plan_bound_target_builds_pick_and_lift(
+    cls, keys, tmp_path
+):
     del keys
-    with _patched_build(cls) as orch:
-        cls.build(resolver=_make_resolver(tmp_path))
-    assert "layout_builder" not in orch.call_args.kwargs
+    orchard = build_task(cls.namespace, resolver=_make_resolver(tmp_path))
+    target = orchard.task.get_role_candidates("pick")[-1]
+    registry = RoleRegistry(num_envs=1)
+    registry.bind_one(0, "pick", target)
+
+    pick, lift = build_task_atomic_action_plan(
+        cls.namespace, orchard, role_registry=registry
+    )
+
+    assert isinstance(pick, PickExecutorCfg) and pick.pick_object_info
+    assert pick.pick_object_info.name == target.scene_name
+    assert (
+        isinstance(lift, MoveExecutorCfg)
+        and lift.gripper_state == "CLOSED"
+        and isinstance(lift.target, MoveByDisplacementCfg)
+        and lift.target.direction == "z"
+        and lift.target.distance > 0
+    )
 
 
 @pytest.mark.parametrize("cls,keys", _VARIANTS)

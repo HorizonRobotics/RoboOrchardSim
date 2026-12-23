@@ -130,6 +130,7 @@ class AssetRegistry:
         *,
         index_path: str | Path | None = None,
         auto_build_index: bool = True,
+        check_staleness: bool = False,
     ) -> None:
         self._asset_root = Path(asset_root)
         self._index_path = (
@@ -143,10 +144,36 @@ class AssetRegistry:
         self._by_super: dict[str, list[str]] = {}
         self._by_tag: dict[str, list[str]] = {}
         self._spec_builders = default_spec_builders()
-        self._load(auto_build=auto_build_index)
+        self._load(
+            auto_build=auto_build_index,
+            check_staleness=check_staleness,
+        )
 
-    def _check_asset_set_staleness(self, table, schema_meta, *, auto_build):
-        """Rebuild (or warn) if the asset set changed since the index build."""
+    @staticmethod
+    def _extract_schema_version(
+        table: pa.Table,
+        *,
+        context: str = "asset_index.parquet",
+    ) -> tuple[dict[bytes, bytes], str]:
+        """Return (schema_meta, decoded_version) or raise VersionError."""
+        schema_meta = table.schema.metadata or {}
+        raw_version = schema_meta.get(b"schema_version")
+        if not isinstance(raw_version, bytes):
+            raise AssetIndexVersionError(
+                f"{context} missing or invalid schema_version "
+                "metadata; rebuild required"
+            )
+        try:
+            version = raw_version.decode()
+        except UnicodeDecodeError as e:
+            raise AssetIndexVersionError(
+                f"{context} schema_version not decodable: {e}; "
+                "rebuild required"
+            ) from e
+        return schema_meta, version
+
+    def _is_asset_set_stale(self, schema_meta: dict[bytes, bytes]) -> bool:
+        """Return True if the asset directory set differs from stored hash."""
         stored = schema_meta.get(b"asset_set_fingerprint")
         if stored is None:
             logger.info(
@@ -154,34 +181,22 @@ class AssetRegistry:
                 "staleness check skipped until next rebuild",
                 self._index_path,
             )
-            return table
+            return False
         current = asset_set_fingerprint(self._asset_root)
-        if stored.decode() == current:
-            return table
-        if auto_build:
-            logger.info(
-                "asset set changed since index build; rebuilding %s",
-                self._index_path,
-            )
-            _build_asset_index_unlocked(
-                str(self._asset_root), output_path=str(self._index_path)
-            )
-            return pq.read_table(str(self._index_path))
-        logger.warning(
-            "asset set changed since index build at %s; index may be stale "
-            "(new/removed assets invisible). Rebuild with build_asset_index "
-            "or pass auto_build_index=True.",
-            self._index_path,
-        )
-        return table
+        return stored.decode() != current
 
-    def _load(self, *, auto_build: bool) -> None:
-        """Load one stable registry view under the index process lock."""
-        with asset_index_lock(self._index_path):
-            self._load_locked(auto_build=auto_build)
+    def _try_read_unlocked(
+        self,
+        *,
+        auto_build: bool,
+        check_staleness: bool,
+    ) -> pa.Table | None:
+        """Read and validate the existing index without taking any file lock.
 
-    def _load_locked(self, *, auto_build: bool) -> None:
-        """Load or rebuild the index while its process lock is held."""
+        Returns the validated table when no rebuild is required, or ``None``
+        when ``auto_build`` is enabled and the index must be built/rebuilt
+        under the write lock.
+        """
         index_path = self._index_path
         if not index_path.exists():
             if not auto_build:
@@ -190,81 +205,113 @@ class AssetRegistry:
                     "run build_asset_index or pass "
                     "auto_build_index=True"
                 )
-            logger.info("index missing; building at %s", index_path)
-            _build_asset_index_unlocked(
-                str(self._asset_root), output_path=str(index_path)
-            )
+            return None
 
         try:
             table = pq.read_table(str(index_path))
         except pa.ArrowInvalid:
             if not auto_build:
                 raise
-            logger.warning(
-                "index at %s is not a complete parquet file; rebuilding",
-                index_path,
-            )
-            _build_asset_index_unlocked(
-                str(self._asset_root), output_path=str(index_path)
-            )
-            table = pq.read_table(str(index_path))
+            return None
 
-        # --- schema-version check (Fix 4) ---
-        schema_meta = table.schema.metadata or {}
-        raw_version = schema_meta.get(b"schema_version")
-        if not isinstance(raw_version, bytes):
-            raise AssetIndexVersionError(
-                "asset_index.parquet missing or invalid schema_version "
-                "metadata; rebuild required"
-            )
-        try:
-            version = raw_version.decode()
-        except UnicodeDecodeError as e:
-            raise AssetIndexVersionError(
-                f"asset_index.parquet schema_version not decodable: {e}; "
-                "rebuild required"
-            ) from e
+        schema_meta, version = self._extract_schema_version(table)
         if version != SCHEMA_VERSION:
             if not auto_build:
                 raise AssetIndexVersionError(
                     f"asset_index.parquet schema_version={version!r} "
                     f"expected {SCHEMA_VERSION!r}; rebuild required"
                 )
-            logger.info(
-                "index schema version mismatch at %s: found %s expected %s; "
-                "rebuilding",
-                index_path,
-                version,
-                SCHEMA_VERSION,
+            return None
+
+        if check_staleness and self._is_asset_set_stale(schema_meta):
+            if auto_build:
+                return None
+            logger.warning(
+                "asset set changed since index build at %s; index may be "
+                "stale (new/removed assets invisible). Rebuild with "
+                "build_asset_index or pass auto_build_index=True.",
+                self._index_path,
             )
+
+        return table
+
+    def _load(
+        self,
+        *,
+        auto_build: bool,
+        check_staleness: bool,
+    ) -> None:
+        """Load one stable registry view without locking on the read path."""
+        table = self._try_read_unlocked(
+            auto_build=auto_build,
+            check_staleness=check_staleness,
+        )
+        if table is None:
+            with asset_index_lock(self._index_path):
+                table = self._rebuild_and_read_locked(
+                    check_staleness=check_staleness,
+                )
+        self._populate_from_table(table)
+
+    def _rebuild_and_read_locked(
+        self,
+        *,
+        check_staleness: bool,
+    ) -> pa.Table:
+        """Double-check under the write lock and rebuild if still needed."""
+        index_path = self._index_path
+        needs_rebuild = False
+
+        if not index_path.exists():
+            logger.info("index missing; building at %s", index_path)
+            needs_rebuild = True
+        else:
+            try:
+                table = pq.read_table(str(index_path))
+            except pa.ArrowInvalid:
+                logger.warning(
+                    "index at %s is not a complete parquet file; rebuilding",
+                    index_path,
+                )
+                needs_rebuild = True
+            else:
+                schema_meta, version = self._extract_schema_version(table)
+                if version != SCHEMA_VERSION:
+                    logger.info(
+                        "index schema version mismatch at %s: found %s "
+                        "expected %s; rebuilding",
+                        index_path,
+                        version,
+                        SCHEMA_VERSION,
+                    )
+                    needs_rebuild = True
+                elif check_staleness and self._is_asset_set_stale(schema_meta):
+                    logger.info(
+                        "asset set changed since index build; rebuilding %s",
+                        index_path,
+                    )
+                    needs_rebuild = True
+                else:
+                    return table
+
+        if needs_rebuild:
             _build_asset_index_unlocked(
                 str(self._asset_root), output_path=str(index_path)
             )
             table = pq.read_table(str(index_path))
-            schema_meta = table.schema.metadata or {}
-            raw_version = schema_meta.get(b"schema_version")
-            if not isinstance(raw_version, bytes):
-                raise AssetIndexVersionError(
-                    "rebuilt asset_index.parquet missing schema_version "
-                    "metadata"
-                )
-            try:
-                version = raw_version.decode()
-            except UnicodeDecodeError as e:
-                raise AssetIndexVersionError(
-                    f"rebuilt asset_index.parquet schema_version not "
-                    f"decodable: {e}"
-                ) from e
+            _, version = self._extract_schema_version(
+                table, context="rebuilt asset_index.parquet"
+            )
             if version != SCHEMA_VERSION:
                 raise AssetIndexVersionError(
                     f"rebuilt asset_index.parquet schema_version={version!r} "
                     f"expected {SCHEMA_VERSION!r}"
                 )
+        return table
 
-        table = self._check_asset_set_staleness(
-            table, schema_meta, auto_build=auto_build
-        )
-
+    def _populate_from_table(self, table: pa.Table) -> None:
+        """Parse and atomically commit all metadata from a parquet table."""
+        index_path = self._index_path
         # --- atomic load (Fix 1 + Fix 2) ---
         metas: dict[str, AssetMeta] = {}
         by_asset_id: dict[str, str] = {}
@@ -414,7 +461,15 @@ class AssetRegistry:
 # color/shape/material use set-overlap / set-disjoint via
 # _attr_match / _attr_differ; scalar fields use ==/!=.
 _MATCH_DIFFER_ALLOWED = frozenset(
-    ("super_category", "category", "color", "shape", "material", "size_bucket")
+    (
+        "domain",
+        "super_category",
+        "category",
+        "color",
+        "shape",
+        "material",
+        "size_bucket",
+    )
 )
 
 _SET_VALUED_FIELDS = frozenset(("color", "shape", "material"))

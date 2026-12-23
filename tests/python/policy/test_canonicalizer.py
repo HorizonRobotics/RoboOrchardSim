@@ -39,6 +39,23 @@ from robo_orchard_sim.policy.canonicalizer import (
     validate_policy_compatibility,
 )
 
+
+@pytest.mark.parametrize(
+    "timestamp,dt", [(None, None), (0.0, 0.02), (12.5, 0.04)]
+)
+def test_canonicalize_observations_optional_sim_time_preserves_values(
+    timestamp, dt
+):
+    canonical = canonicalize_observations(
+        observations={},
+        instruction=None,
+        schema=PolicyBindingSchema(schema_version="1", embodiment_type="test"),
+        timestamp_s=timestamp,
+        control_dt_s=dt,
+    )
+    assert (canonical.timestamp_s, canonical.control_dt_s) == (timestamp, dt)
+
+
 _FRANKA_SCHEMA_PATH = (
     _REPO_ROOT
     / "robo_orchard_sim"

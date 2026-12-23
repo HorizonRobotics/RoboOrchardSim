@@ -30,6 +30,8 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from robo_orchard_sim.orchard_env.camera_mode import parse_camera_mode
+
 if TYPE_CHECKING:
     from robo_orchard_sim.pipeline.evaluator.distributed import (
         EvaluationManifest,
@@ -64,6 +66,19 @@ def run_shard(
     """Own Isaac, the policy client, evaluation and output for one shard."""
     if num_record is not None and num_record < 0:
         raise ValueError("num_record must be non-negative")
+    camera_mode = parse_camera_mode(task_settings.get("camera_mode", "native"))
+    if camera_mode != shard.camera_mode:
+        raise ValueError(
+            f"shard {shard.shard_id!r}: camera_mode differs: "
+            f"manifest={shard.camera_mode!r}, task config={camera_mode!r}"
+        )
+    negative_validation = task_settings.get("negative_validation", False)
+    if negative_validation is not shard.negative_validation:
+        raise ValueError(
+            f"shard {shard.shard_id!r}: negative_validation differs: "
+            f"manifest={shard.negative_validation!r}, "
+            f"task config={negative_validation!r}"
+        )
 
     from robo_orchard_core.policy.base import PolicyConfig
 
@@ -107,13 +122,23 @@ def run_shard(
         record_dir=str(shard_out / "records"),
         seed=shard.seed_start,
         episode_num=shard.episode_count,
+        **(
+            {"num_rounds": task_settings["num_rounds"]}
+            if "num_rounds" in task_settings
+            else {}
+        ),
+        subtask_max_steps=task_settings.get("subtask_max_steps"),
+        instruction_mode=task_settings.get("instruction_mode"),
+        camera_mode=camera_mode,
         swap=swap,
         scene_seed_candidates=shard.candidate_scene_seeds(),
         resample_on_skip=shard.scene_seeds is None,
         max_steps=task_settings["max_steps"],
+        negative_validation=negative_validation,
         snapshot_path=task_settings["snapshot"],
         splits_path=task_settings["splits"],
     )
+    evaluator_cfg.save_evaluation_settings(config_out)
     outcome = ShardSummary(shard=shard, result_json_path=str(result_path))
 
     def save_summary() -> None:

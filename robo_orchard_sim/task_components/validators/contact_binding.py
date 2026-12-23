@@ -19,6 +19,7 @@
 from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
+from itertools import product
 
 import torch
 
@@ -35,14 +36,47 @@ ContactFilterKey = tuple[int, SceneEntityKey]
 
 @dataclass(frozen=True, slots=True)
 class GripperContactPair:
-    """The two sensor/body pairs belonging to one manipulator gripper."""
+    """One pair of opposing contact bodies on a manipulator gripper."""
 
     sensor_names: tuple[str, str]
     body_names: tuple[str, str]
 
 
+@dataclass(frozen=True, slots=True)
+class FingerContact:
+    """World-frame force on a finger and its mean contact point on one body.
+
+    Both vectors are snapshots on the sensor device. A missing point is NaN.
+    """
+
+    force_w: torch.Tensor
+    position_w: torch.Tensor
+
+
+def gripper_body_sides(
+    bodies: tuple[str | tuple[str, ...], ...],
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Normalize a gripper's two opposing sides into body groups."""
+    if len(bodies) != 2:
+        raise ValueError(
+            "Opposing contact needs exactly two gripper sides per "
+            f"manipulator, got {list(bodies)}."
+        )
+    sides = tuple(
+        (side,) if isinstance(side, str) else tuple(side) for side in bodies
+    )
+    if any(not side or any(not body for body in side) for side in sides):
+        raise ValueError(
+            "Gripper contact sides must contain non-empty bodies."
+        )
+    names = sides[0] + sides[1]
+    if len(set(names)) != len(names):
+        raise ValueError("Gripper contact bodies must be unique across sides.")
+    return sides[0], sides[1]
+
+
 def gripper_contact_sensors(context) -> tuple[GripperContactPair, ...]:
-    """Return per-finger sensor names grouped by manipulator."""
+    """Return all opposing body pairs within each manipulator gripper."""
     if context.robot is None:
         raise ValueError("Contact checks need robot metadata in the context.")
     groups = context.robot.gripper_body_groups
@@ -52,22 +86,23 @@ def gripper_contact_sensors(context) -> tuple[GripperContactPair, ...]:
         )
     pairs = []
     for manipulator_idx, bodies in enumerate(groups):
-        if len(bodies) != 2:
-            raise ValueError(
-                "Opposing contact needs exactly two gripper bodies per "
-                f"manipulator, got {list(bodies)}."
-            )
-        pairs.append(
-            GripperContactPair(
-                sensor_names=(
-                    f"{GRIPPER_CONTACT_NAMESPACE}/"
-                    f"{GRIPPER_CONTACT_SENSOR_PREFIX}{manipulator_idx}_0",
-                    f"{GRIPPER_CONTACT_NAMESPACE}/"
-                    f"{GRIPPER_CONTACT_SENSOR_PREFIX}{manipulator_idx}_1",
-                ),
-                body_names=(bodies[0], bodies[1]),
-            )
+        left, right = gripper_body_sides(bodies)
+        prefix = (
+            f"{GRIPPER_CONTACT_NAMESPACE}/"
+            f"{GRIPPER_CONTACT_SENSOR_PREFIX}{manipulator_idx}_"
         )
+        for (first_idx, first), (second_idx, second) in product(
+            enumerate(left), enumerate(right, start=len(left))
+        ):
+            pairs.append(
+                GripperContactPair(
+                    sensor_names=(
+                        f"{prefix}{first_idx}",
+                        f"{prefix}{second_idx}",
+                    ),
+                    body_names=(first, second),
+                )
+            )
     return tuple(pairs)
 
 
@@ -80,6 +115,7 @@ class ContactBinding:
         self.sensor_name = sensor_name
         self._bound: dict[ContactFilterKey, str] = {}
         self._columns: dict[ContactFilterKey, int] = {}
+        self._view = None
 
     @property
     def bound_targets(self) -> Mapping[ContactFilterKey, str]:
@@ -96,7 +132,8 @@ class ContactBinding:
             raise ValueError(
                 f"Contact binding for '{self.sensor_name}' needs targets."
             )
-        if dict(targets) == self._bound:
+        sensor = env.scene[self.sensor_name]
+        if targets == self._bound and sensor.contact_physx_view is self._view:
             return
 
         ordered_keys = sorted(
@@ -107,14 +144,17 @@ class ContactBinding:
                 str(item[1]),
             ),
         )
-        ordered_paths = [targets[key] for key in ordered_keys]
-        sensor = env.scene[self.sensor_name]
+        ordered_paths = list(
+            dict.fromkeys(targets[key] for key in ordered_keys)
+        )
         sensor.cfg.filter_prim_paths_expr = ordered_paths
+        self._view = None
         # IsaacLab exposes no public runtime filter-refresh API.
         sensor._initialize_impl()
 
-        self._bound = dict(targets)
         self._columns = self._resolve_columns(sensor, targets)
+        self._bound = dict(targets)
+        self._view = sensor.contact_physx_view
 
     def _resolve_columns(
         self,
@@ -132,6 +172,49 @@ class ContactBinding:
                     f"'{prim_path}'. Resolved: {filter_paths}."
                 ) from None
         return columns
+
+    def validate(self, env) -> None:
+        """Reject missing or incomplete filtered evidence channels."""
+        data = env.scene[self.sensor_name].data
+        for name in ("force_matrix_w", "contact_pos_w"):
+            buffer = getattr(data, name, None)
+            if (
+                buffer is None
+                or buffer.ndim != 4
+                or buffer.shape[0] != env.num_envs
+                or buffer.shape[1] != 1
+                or buffer.shape[2] <= max(self._columns.values())
+                or buffer.shape[3] != 3
+            ):
+                raise ValueError(
+                    f"Contact sensor {self.sensor_name!r} needs {name} with "
+                    "one body and a filtered 3-vector per target and env."
+                )
+
+    def snapshot(
+        self, env, targets: tuple[SceneEntityKey, ...], env_idx: int
+    ) -> dict[SceneEntityKey, FingerContact]:
+        """Copy one sensor sample for all requested targets in one env."""
+        columns = [self._columns[env_idx, target] for target in targets]
+        data = env.scene[self.sensor_name].data
+        forces = data.force_matrix_w
+        if forces is None or forces.shape[1] != 1:
+            raise ValueError(
+                f"Contact sensor {self.sensor_name!r} needs filtered forces "
+                "for exactly one finger body."
+            )
+        points = data.contact_pos_w
+        if points is None or points.shape[1] != 1:
+            raise ValueError(
+                f"Contact sensor {self.sensor_name!r} needs contact points "
+                "for exactly one finger body."
+            )
+        forces = forces[env_idx, 0, columns]
+        points = points[env_idx, 0, columns]
+        return {
+            target: FingerContact(forces[idx], points[idx])
+            for idx, target in enumerate(targets)
+        }
 
     def finger_force(
         self,
@@ -195,6 +278,8 @@ __all__ = [
     "GRIPPER_CONTACT_NAMESPACE",
     "GRIPPER_CONTACT_SENSOR_PREFIX",
     "ContactBinding",
+    "FingerContact",
     "GripperContactPair",
     "gripper_contact_sensors",
+    "gripper_body_sides",
 ]

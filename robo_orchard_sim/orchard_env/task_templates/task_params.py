@@ -20,16 +20,22 @@ from __future__ import annotations
 import copy
 import math
 
-from pydantic import Field, model_validator
+from pydantic import ConfigDict, Field, model_validator
 from robo_orchard_core.utils.config import Config
 from typing_extensions import Literal
 
+from robo_orchard_sim.ext.envs.managers.events.camera_pose_reset import (
+    CameraPoseRange,
+)
 from robo_orchard_sim.ext.envs.managers.events.light_reset import (
     LightPoseCfg,
     RangeCfg,
 )
 from robo_orchard_sim.ext.envs.managers.events.texture_reset import (
     TextureResetTermCfg,
+)
+from robo_orchard_sim.ext.models.sensors.camera import (
+    CameraMountType,
 )
 
 
@@ -69,6 +75,75 @@ class TaskPoseResetConfig(Config):
     ] = "random_non_overlap"
     pose_range: PoseRangeConfig = PoseRangeConfig()
     min_separation: float = 0.03
+
+
+_CAMERA_RESET_PRESETS: dict[str, dict[str, object]] = {
+    "default_camera_pose": {
+        # Parent-frame offsets: position in meters, rotation in radians.
+        "pose_ranges": {
+            "external": {
+                "x": (-0.03, 0.03),
+                "y": (-0.03, 0.03),
+                "z": (-0.02, 0.02),
+                "roll": (-0.05, 0.05),
+                "pitch": (-0.05, 0.05),
+                "yaw": (-0.05, 0.05),
+            },
+            "wrist": {
+                "x": (-0.002, 0.002),
+                "y": (-0.002, 0.002),
+                "z": (-0.002, 0.002),
+                "roll": (-0.01, 0.01),
+                "pitch": (-0.01, 0.01),
+                "yaw": (-0.01, 0.01),
+            },
+        },
+    },
+}
+
+
+class TaskCameraResetConfig(Config):
+    """Complete ranges selected by camera name, otherwise mount type.
+
+    Named ranges replace type ranges entirely. Within a preset, an explicit
+    range also replaces the entire range for that key, without axis merging.
+    Missing axes are neutral; missing types are rejected by the live event.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    enable: bool = False
+    preset: str | None = "default_camera_pose"
+    pose_ranges: dict[CameraMountType, CameraPoseRange] = Field(
+        default_factory=dict
+    )
+    camera_pose_ranges: dict[str, CameraPoseRange] = Field(
+        default_factory=dict
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def apply_preset(cls, value: object) -> object:
+        """Expand camera defaults before validating explicit overrides."""
+        if not isinstance(value, dict):
+            return value
+        # Retain enable-only configuration behavior for existing task YAML.
+        preset = value.get("preset", "default_camera_pose")
+        if preset is None:
+            return value
+        if preset not in _CAMERA_RESET_PRESETS:
+            raise ValueError(f"Unknown camera_reset preset: {preset}")
+        merged = copy.deepcopy(_CAMERA_RESET_PRESETS[preset])
+        for field, override in value.items():
+            if field in ("pose_ranges", "camera_pose_ranges") and isinstance(
+                override, dict
+            ):
+                ranges = dict(merged.get(field, {}))
+                ranges.update(override)
+                merged[field] = ranges
+            else:
+                merged[field] = override
+        return merged
 
 
 class TaskDistantLightConfig(Config):

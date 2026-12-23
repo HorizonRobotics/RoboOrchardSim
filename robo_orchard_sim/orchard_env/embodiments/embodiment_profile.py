@@ -58,7 +58,7 @@ class ManipulatorProfile:
     arm_joint_names: tuple[str, ...]
     ee_body_name: str
     gripper_joint_names: tuple[str, ...] = ()
-    gripper_body_names: tuple[str, ...] = ()
+    gripper_body_names: tuple[str | tuple[str, ...], ...] = ()
     body_names: tuple[str, ...] = ()
     base_body_name: str | None = None
 
@@ -76,7 +76,10 @@ class ManipulatorProfile:
         object.__setattr__(
             self,
             "gripper_body_names",
-            _to_tuple(self.gripper_body_names),
+            tuple(
+                side if isinstance(side, str) else tuple(side)
+                for side in (self.gripper_body_names or ())
+            ),
         )
         object.__setattr__(self, "body_names", _to_tuple(self.body_names))
         if not self.arm_joint_names:

@@ -83,15 +83,27 @@ class SpatialRelationTaskDefinitionBase(TaskDefinition):
         # names, the placements and the YAML all read the same. Only
         # filled in where the YAML stayed quiet, leaving an explicit
         # prim_name to win.
+        task_params = SpatialTaskParams(
+            **cls.resolve_task_params(config_path=config_path)
+        )
+        if getattr(task_params, "logic_mode", None) == "not":
+            from robo_orchard_sim.task_components.logic_mode import (
+                rewrite_spatial_directions_asset_configs_for_not,
+            )
+
+            resolver_seed = getattr(resolver, "_seed", 0)
+            asset_configs = rewrite_spatial_directions_asset_configs_for_not(
+                asset_configs,
+                seed=int(resolver_seed)
+                if isinstance(resolver_seed, int)
+                else 0,
+            )
         for key, entry in asset_configs.items():
             if "anchor" not in entry:
                 entry.setdefault("prim_name", key)
 
         resolved = resolver.resolve(asset_configs)
         task_assets = TaskAssets.from_resolved(resolved)
-        task_params = SpatialTaskParams(
-            **cls.resolve_task_params(config_path=config_path)
-        )
         scene = cls.resolve_scene(config_path=config_path)
         PickTaskDefinitionBase._apply_light_reset_scene_overrides(
             scene, task_params

@@ -43,6 +43,9 @@ asset_configs:
 
 task:
   params:
+    camera_reset:
+      enable: false
+      preset: default_camera_pose
     pose_reset:
       # Candidates are placed around wherever the reference landed, not
       # at absolute coordinates: distance is the whole point here, and

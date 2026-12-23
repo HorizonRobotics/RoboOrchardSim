@@ -117,6 +117,8 @@ def build_rigid_object_spec(
         interaction_path=meta.interaction_path,
         uuid=meta.uuid,
         category=meta.category,
+        super_category=meta.super_category,
+        asset_tags=tuple(sorted(meta.tags)),
         actor_type=role,
         attributes={
             "color": tuple(sorted(meta.color or ())),
@@ -179,11 +181,13 @@ def build_articulated_object_spec(
         description=meta.description or meta.name or meta.category,
         usd_path=meta.usd_path,
         category=meta.category,
+        super_category=meta.super_category,
         actor_type=role,
         aabb_min=aabb_min,
         aabb_max=aabb_max,
         tags=meta.tags,
         joint_operations=metadata.joints,
+        placement_regions=metadata.placement_regions,
         template_cfg=template_cfg,
         **properties,
     )

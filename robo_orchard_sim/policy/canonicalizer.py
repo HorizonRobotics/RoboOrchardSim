@@ -92,6 +92,8 @@ def canonicalize_observations(
     observations: dict[str, Any],
     instruction: str | None,
     schema: PolicyBindingSchema,
+    timestamp_s: float | None = None,
+    control_dt_s: float | None = None,
 ) -> CanonicalPolicyInput:
     """Map raw simulator observations into canonical policy slots."""
     cameras: dict[str, dict[str, Any]] = {}
@@ -152,6 +154,8 @@ def canonicalize_observations(
         cameras=cameras,
         manipulators=manipulators,
         action_layout=compile_action_layout(schema),
+        timestamp_s=timestamp_s,
+        control_dt_s=control_dt_s,
     )
 
 

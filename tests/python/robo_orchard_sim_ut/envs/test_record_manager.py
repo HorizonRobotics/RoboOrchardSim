@@ -302,7 +302,6 @@ def _make_env_reset_stub(
     env.extras = {}
     env._step_count = 3
     env._is_closed = True
-    env.RESET = ("reset", lambda **kwargs: kwargs)
     return env
 
 

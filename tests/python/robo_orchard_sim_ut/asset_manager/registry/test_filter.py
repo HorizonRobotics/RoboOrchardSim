@@ -193,3 +193,25 @@ def test_filter_shape_and_material_use_same_containment_rule():
     assert AssetFilter(shape="tapered").matches(multi)
     assert AssetFilter(material="metal").matches(multi)
     assert not AssetFilter(shape="cube").matches(multi)
+
+
+@pytest.mark.parametrize(
+    ("colors", "expected"),
+    [
+        (None, False),
+        (frozenset(), False),
+        (frozenset({" "}), False),
+        (frozenset({"red"}), True),
+        (frozenset({"red", "yellow"}), False),
+    ],
+)
+def test_asset_filter_single_color_metadata_keeps_exactly_one_label(
+    colors, expected
+):
+    assert (
+        AssetFilter(single_color=True).matches(_meta(color=colors)) is expected
+    )
+
+
+def test_asset_filter_default_multicolor_asset_remains_eligible():
+    assert AssetFilter().matches(_meta(color=frozenset({"red", "yellow"})))

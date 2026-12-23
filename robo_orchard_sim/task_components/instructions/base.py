@@ -3,6 +3,7 @@
 import dataclasses
 import json
 import random
+import re
 import string
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -20,6 +21,7 @@ __all__ = [
     "InstructionAttributeName",
     "InstructionWrapper",
     "InstructionRenderError",
+    "LiteralInstruction",
     "render_instruction_from_registry",
 ]
 
@@ -416,6 +418,23 @@ class InstructionActor:
         )
 
 
+_INDEFINITE_ARTICLE_RE = re.compile(r"\b([Aa])\s+([aeiouAEIOU][a-zA-Z-]*)")
+
+
+def _fix_indefinite_articles(text: str) -> str:
+    """Replace 'a <vowel-word>' with 'an <vowel-word>'."""
+
+    def _repl(match: re.Match[str]) -> str:
+        article, word = match.group(1), match.group(2)
+        lower = word.lower()
+        if lower.startswith(("uni", "use", "eur", "one", "once")):
+            return match.group(0)
+        fixed = "An" if article == "A" else "an"
+        return f"{fixed} {word}"
+
+    return _INDEFINITE_ARTICLE_RE.sub(_repl, text)
+
+
 class InstructionRenderError(ValueError):
     """Raised when strict rendering cannot resolve one or more placeholders."""
 
@@ -660,7 +679,9 @@ class InstructionWrapper:
             actor_description_seed=actor_description_seed,
         )
         template = self._select_template(seed=template_seed)
-        text = self._render_template(template=template, context=context)
+        text = _fix_indefinite_articles(
+            self._render_template(template=template, context=context)
+        )
         actor_descriptions = self._render_actor_descriptions(context)
         return text, actor_descriptions
 
@@ -818,3 +839,19 @@ class InstructionWrapper:
         if format_spec:
             format_part = f":{format_spec}"
         return f"{{{field_name}{conversion_part}{format_part}}}"
+
+
+class LiteralInstruction(InstructionWrapper):
+    """Render fixed text without template lookup or interpolation."""
+
+    def __init__(self, text: str) -> None:
+        self._text = text
+        super().__init__("literal", template_mode="fixed")
+
+    def _load_template_payload(self, template: str) -> Mapping[str, Any]:
+        return {"fixed": self._text}
+
+    def _render_template(
+        self, *, template: str, context: dict[str, Any]
+    ) -> str:
+        return template

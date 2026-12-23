@@ -38,21 +38,25 @@ def Vec3d_to_tuple(vec: Gf.Vec3d) -> tuple[float, float, float]:
 
 
 def capture_viewport_to_buffer(
-    viewport_api: Any, on_capture_fn: Callable[[torch.Tensor], None]
+    viewport_api: Any,
+    on_capture_fn: Callable[[torch.Tensor], None],
+    *,
+    on_error_fn: Optional[Callable[[Exception], None]] = None,
 ):
     """Capture viewport to buffer.
 
     This function is a wrapper around
     `omni.kit.viewport.utility.capture_viewport_to_buffer` that converts
-    the buffer to a numpy array and calls the given callback function.
+    the buffer to a tensor and calls the given callback function.
 
     The capture is triggered by simulation events, so the callback function
     will be called asynchronously.
 
     Args:
         viewport_api: The viewport API object.
-        on_capture_fn(np.ndarray): The callback function that takes the
-            captured image as a numpy array.
+        on_capture_fn: The callback receiving the captured image tensor.
+        on_error_fn: Optional callback receiving buffer conversion or image
+            callback errors. Without it, failures are reported as warnings.
     """
 
     def on_viewport_captured_as_np(
@@ -71,13 +75,17 @@ def capture_viewport_to_buffer(
                 ctypes.c_char_p,
             ]
             content = ctypes.pythonapi.PyCapsule_GetPointer(buffer, None)
-        except Exception as e:
-            warnings.warn(f"Failed to capture viewport: {e}", stacklevel=2)
-            return
-        img = torch.frombuffer(content.contents, dtype=torch.uint8).reshape(
-            [height, width, 4]
-        )
-        on_capture_fn(img)
+            img = torch.frombuffer(
+                content.contents, dtype=torch.uint8
+            ).reshape([height, width, 4])
+            on_capture_fn(img)
+        except Exception as error:
+            if on_error_fn is not None:
+                on_error_fn(error)
+            else:
+                warnings.warn(
+                    f"Failed to capture viewport: {error}", stacklevel=2
+                )
 
     from omni.kit.viewport.utility import (
         capture_viewport_to_buffer as _capture_viewport_to_buffer,
@@ -139,6 +147,11 @@ class ViewportCamera:
     def updates_enabled(self, value: bool):
         self._viewport_api.updates_enabled = value
 
+    @property
+    def resolution(self) -> tuple[int, int]:
+        """Return the current viewport texture resolution."""
+        return tuple(self._viewport_api.get_texture_resolution())
+
     @contextlib.contextmanager
     def enable_updates(self):
         old_update = self.updates_enabled
@@ -181,7 +194,10 @@ class ViewportCamera:
         return (local2world_quat.GetReal(), quat_im[0], quat_im[1], quat_im[2])
 
     def capture_viewport_to_buffer(
-        self, on_capture_fn: Callable[[torch.Tensor], None]
+        self,
+        on_capture_fn: Callable[[torch.Tensor], None],
+        *,
+        on_error_fn: Optional[Callable[[Exception], None]] = None,
     ):
         """Capture viewport to buffer.
 
@@ -189,10 +205,13 @@ class ViewportCamera:
         callback with the buffer.
 
         Args:
-            on_capture_fn(np.ndarray): The callback function that takes the
-                captured image as a numpy array.
+            on_capture_fn: The callback receiving the captured image tensor.
+            on_error_fn: Optional callback for conversion or image callback
+                errors; omitted errors are reported as warnings.
         """
-        return capture_viewport_to_buffer(self._viewport_api, on_capture_fn)
+        return capture_viewport_to_buffer(
+            self._viewport_api, on_capture_fn, on_error_fn=on_error_fn
+        )
 
     def set_rotation_quat_world(self, quat: tuple[float, float, float, float]):
         """Set the camera rotation quaternion in world coordinates.

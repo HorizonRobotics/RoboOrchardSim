@@ -31,12 +31,48 @@ from typing import Any
 
 import cv2
 import numpy as np
+from google.protobuf.message import DecodeError
+from google.protobuf.struct_pb2 import Struct
 from mcap.reader import make_reader
+from mcap.records import Channel, Schema
 from mcap_protobuf.decoder import DecoderFactory
 from PIL import Image, ImageDraw, ImageFont
 
 FPS = 30
 NS = 1_000_000_000
+_INSTRUCTION_TOPICS = ("/step_data", "/instruction", "/meta_data")
+_CJK_TEXT = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
+_CJK_FONTS = (
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    "NotoSansCJK-Regular.ttc",
+)
+
+
+@dataclass
+class _Subtitles:
+    events: list[tuple[int, str]]
+    lines_by_text: dict[str, list[str]]
+    font: ImageFont.FreeTypeFont | ImageFont.ImageFont
+    padding: int
+    line_height: int
+    height: int
+
+    def render(self, text: str, width: int) -> np.ndarray:
+        band = Image.new("RGB", (width, self.height), (20, 24, 30))
+        draw = ImageDraw.Draw(band)
+        for row, line in enumerate(self.lines_by_text.get(text, ())):
+            left, top, _, _ = self.font.getbbox(line)
+            draw.text(
+                (
+                    self.padding - left,
+                    self.padding + row * self.line_height - top,
+                ),
+                line,
+                font=self.font,
+                fill=(245, 247, 250),
+            )
+        return np.asarray(band)[:, :, ::-1]
 
 
 @dataclass
@@ -46,6 +82,7 @@ class VideoSpec:
     start: int
     frames: int
     identity: str
+    subtitles: _Subtitles | None = None
 
     @property
     def width(self) -> int:
@@ -53,7 +90,9 @@ class VideoSpec:
 
     @property
     def height(self) -> int:
-        return self.sizes[0][1]
+        return self.sizes[0][1] + (
+            self.subtitles.height if self.subtitles is not None else 0
+        )
 
 
 def _is_rgb(topic: str) -> bool:
@@ -67,32 +106,90 @@ def _decode(data: bytes) -> np.ndarray:
     return frame
 
 
+def _read_instruction(
+    schema: Schema | None, channel: Channel, data: bytes
+) -> str | None:
+    if (
+        schema is None
+        or schema.name != "google.protobuf.Struct"
+        or channel.message_encoding != "protobuf"
+    ):
+        return None
+    try:
+        value = Struct.FromString(data).fields.get("instruction")
+    except DecodeError:
+        return None
+    if value is None or value.WhichOneof("kind") != "string_value":
+        return None
+    return value.string_value.strip()
+
+
+def _select_instruction_events(
+    history: dict[str, list[tuple[int, str]]], start: int, end: int
+) -> list[tuple[int, str]]:
+    for topic in _INSTRUCTION_TOPICS[:2]:
+        events: list[tuple[int, str]] = []
+        for timestamp, text in history.get(topic, ()):
+            if timestamp > end:
+                break
+            timestamp = max(start, timestamp)
+            if events and events[-1][0] == timestamp:
+                events.pop()
+            if text != (events[-1][1] if events else ""):
+                events.append((timestamp, text))
+        if any(text for _, text in events):
+            return events
+    for _, text in reversed(history.get("/meta_data", ())):
+        if text:
+            return [(start, text)]
+    return []
+
+
 def inspect_mcap(path: Path) -> VideoSpec:
-    """Read RGB timing, dimensions and fingerprint."""
+    """Read RGB timing, dimensions, instructions and fingerprint."""
     dimensions: dict[str, tuple[int, int]] = {}
+    history: dict[str, list[tuple[int, str]]] = {}
     digest = hashlib.sha256(b"mcap-rgb-mosaic-v2-fps30")
     start = end = None
     with path.open("rb") as stream:
-        reader = make_reader(stream, decoder_factories=[DecoderFactory()])
+        decoder_factory = DecoderFactory()
+        reader = make_reader(stream)
         summary = reader.get_summary()
         topics = (
-            [c.topic for c in summary.channels.values() if _is_rgb(c.topic)]
+            [
+                c.topic
+                for c in summary.channels.values()
+                if _is_rgb(c.topic) or c.topic in _INSTRUCTION_TOPICS
+            ]
             if summary is not None
             else None
         )
-        for schema, channel, message, decoded in reader.iter_decoded_messages(
-            topics=topics
-        ):
-            if not _is_rgb(channel.topic):
+        for schema, channel, message in reader.iter_messages(topics=topics):
+            topic = channel.topic
+            if topic in _INSTRUCTION_TOPICS:
+                text = _read_instruction(schema, channel, message.data)
+                if text is not None:
+                    events = history.setdefault(topic, [])
+                    if not events or events[-1][1] != text:
+                        events.append((message.log_time, text))
                 continue
-            if schema.name != "foxglove.CompressedImage":
-                raise ValueError(f"Unsupported RGB schema: {schema.name}")
-            if channel.topic not in dimensions:
-                dimensions[channel.topic] = _decode(decoded.data).shape[:2]
+            if not _is_rgb(topic):
+                continue
+            if schema is None or schema.name != "foxglove.CompressedImage":
+                raise ValueError(f"Unsupported RGB schema on {topic}")
+            if topic not in dimensions:
+                decoder = decoder_factory.decoder_for(
+                    channel.message_encoding, schema
+                )
+                if decoder is None:
+                    raise ValueError(f"Unsupported RGB encoding on {topic}")
+                dimensions[topic] = _decode(decoder(message.data).data).shape[
+                    :2
+                ]
             if start is None:
                 start = message.log_time
             end = message.log_time
-            digest.update(channel.topic.encode() + b"\0")
+            digest.update(topic.encode() + b"\0")
             digest.update(message.log_time.to_bytes(8, "little"))
             digest.update(message.data)
     if start is None or end is None:
@@ -108,12 +205,27 @@ def inspect_mcap(path: Path) -> VideoSpec:
         )
         for t in topics
     ]
+    frames = (end - start) * FPS // NS + 1
+    events = _select_instruction_events(
+        history, start, start + (frames - 1) * NS // FPS
+    )
+    version = "mcap-rgb-v2:"
+    subtitles = None
+    if events:
+        subtitles = _layout_subtitles(events, sum(w for w, _ in sizes), height)
+        version = "mcap-rgb-subtitles-v2:"
+        digest.update(version.encode())
+        font = subtitles.font
+        font_name = (
+            font.getname()
+            if isinstance(font, ImageFont.FreeTypeFont)
+            else ("Pillow", "default")
+        )
+        digest.update(
+            json.dumps((font_name, events), ensure_ascii=False).encode("utf-8")
+        )
     return VideoSpec(
-        topics,
-        sizes,
-        start,
-        (end - start) * FPS // NS + 1,
-        "mcap-rgb-v2:" + digest.hexdigest(),
+        topics, sizes, start, frames, version + digest.hexdigest(), subtitles
     )
 
 
@@ -124,23 +236,93 @@ def _view_name(topic: str) -> str:
     return topic
 
 
-@lru_cache(maxsize=128)
-def _label_badge(label: str, height: int, width: int) -> np.ndarray:
-    factor = 3
-    font_size = max(10, round(height / 32))
-    padding = max(3, round(height / 80))
+def _load_font(
+    size: int, *, prefer_cjk: bool = False
+) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     for name in (
+        *(_CJK_FONTS if prefer_cjk else ()),
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         "DejaVuSans.ttf",
         "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
     ):
         try:
-            font = ImageFont.truetype(name, font_size * factor)
-            break
+            return ImageFont.truetype(name, size)
         except OSError:
             continue
-    else:
-        font = ImageFont.load_default(size=font_size * factor)
+    return ImageFont.load_default(size=size)
+
+
+def _wrap_subtitle(
+    text: str,
+    font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+    width: int,
+) -> list[str]:
+    def fits(line: str) -> bool:
+        left, _, right, _ = font.getbbox(line)
+        return right - left <= width
+
+    lines = []
+    current = ""
+    for word in text.split():
+        joined = f"{current} {word}" if current else word
+        if fits(joined):
+            current = joined
+            continue
+        if current:
+            lines.append(current)
+        current = ""
+        if fits(word):
+            current = word
+            continue
+        for char in word:
+            if current and not fits(current + char):
+                lines.append(current)
+                current = ""
+            current += char
+    if current:
+        lines.append(current)
+    return lines
+
+
+def _layout_subtitles(
+    events: list[tuple[int, str]], width: int, camera_height: int
+) -> _Subtitles:
+    font_size = min(max(14, round(camera_height / 22)), max(1, width // 2))
+    padding = min(max(4, font_size // 2), (width - 1) // 4)
+    texts = {text for _, text in events if text}
+    font = _load_font(
+        font_size, prefer_cjk=any(_CJK_TEXT.search(text) for text in texts)
+    )
+    lines_by_text = {
+        text: [
+            line
+            for paragraph in text.splitlines()
+            for line in (
+                _wrap_subtitle(paragraph, font, width - 2 * padding) or [""]
+            )
+        ]
+        for text in texts
+    }
+    glyph_height = 1
+    for lines in lines_by_text.values():
+        for line in lines:
+            _, top, _, bottom = font.getbbox(line)
+            glyph_height = max(glyph_height, bottom - top)
+    line_spacing = max(2, font_size // 4)
+    line_height = glyph_height + line_spacing
+    rows = max(map(len, lines_by_text.values()))
+    height = 2 * padding + rows * line_height - line_spacing
+    return _Subtitles(
+        events, lines_by_text, font, padding, line_height, height + height % 2
+    )
+
+
+@lru_cache(maxsize=128)
+def _label_badge(label: str, height: int, width: int) -> np.ndarray:
+    factor = 3
+    font_size = max(10, round(height / 32))
+    padding = max(3, round(height / 80))
+    font = _load_font(font_size * factor)
     left, top, right, bottom = font.getbbox(label)
     pad = padding * factor
     badge = Image.new("RGBA", (right - left + 2 * pad, bottom - top + 2 * pad))
@@ -290,6 +472,11 @@ def _encode(path: Path, output: Path, spec: VideoSpec) -> None:
             messages = iter(reader.iter_decoded_messages(topics=spec.topics))
             pending = next(messages, None)
             frames: dict[str, np.ndarray] = {}
+            subtitles = spec.subtitles
+            instructions = iter(subtitles.events if subtitles else ())
+            next_instruction = next(instructions, None)
+            text = ""
+            band = None
             for index in range(spec.frames):
                 timestamp = spec.start + index * NS // FPS
                 while pending is not None and pending[2].log_time <= timestamp:
@@ -305,6 +492,18 @@ def _encode(path: Path, output: Path, spec: VideoSpec) -> None:
                     ],
                     axis=1,
                 )
+                if subtitles is not None:
+                    active = text
+                    while (
+                        next_instruction is not None
+                        and next_instruction[0] <= timestamp
+                    ):
+                        active = next_instruction[1]
+                        next_instruction = next(instructions, None)
+                    if band is None or active != text:
+                        text = active
+                        band = subtitles.render(text, spec.width)
+                    canvas = np.concatenate((band, canvas), axis=0)
                 process.stdin.write(canvas.tobytes())
             process.stdin.close()
             if process.wait() != 0:

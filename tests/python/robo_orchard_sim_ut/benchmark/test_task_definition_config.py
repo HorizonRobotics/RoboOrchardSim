@@ -25,6 +25,7 @@ from __future__ import annotations
 import textwrap
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import yaml
@@ -34,9 +35,15 @@ from robo_orchard_sim.benchmark import (
     registration as task_registration,
     registry as task_registry,
 )
-from robo_orchard_sim.benchmark.base import TaskDefinition
+from robo_orchard_sim.benchmark.base import (
+    TaskDefinition,
+    TaskDefinitionConfig,
+)
 from robo_orchard_sim.orchard_env.assets import RigidObjectSpec, TaskAssets
 from robo_orchard_sim.orchard_env.orchard_env import OrchardEnv
+from robo_orchard_sim.orchard_env.task_templates.exclusion_task import (
+    ExclusionTaskParams,
+)
 from robo_orchard_sim.task_components.instructions.base import (
     InstructionWrapper,
 )
@@ -47,6 +54,154 @@ from robo_orchard_sim.task_components.instructions.counterfactual import (
 TASK_SUITE_ROOT = (
     Path(__file__).resolve().parents[4] / "robo_orchard_sim" / "benchmark"
 )
+EXCLUSION_PLACEMENT = {"item": "objects/banana", "receiver": "objects/plate"}
+EXCLUSION_JOINT_GOAL = {
+    "scene_name": "objects/drawer",
+    "joint": "top",
+    "position_range": (0.2, 0.4),
+}
+
+
+@pytest.mark.parametrize(
+    ("params", "message"),
+    [
+        pytest.param(
+            {
+                "placements": (EXCLUSION_PLACEMENT,),
+                "exclude": {"objects": ("objects/apple",) * 2},
+            },
+            "exclude.objects must not contain duplicates",
+            id="duplicate-object",
+        ),
+        pytest.param(
+            {
+                "placements": (EXCLUSION_PLACEMENT,),
+                "exclude": {"objects": (EXCLUSION_PLACEMENT["item"],)},
+            },
+            "overlaps with placement items",
+            id="object-overlap",
+        ),
+        pytest.param(
+            {"exclude": {"joints": (EXCLUSION_JOINT_GOAL,)}},
+            "at least one positive goal",
+            id="missing-positive-goals",
+        ),
+        pytest.param(
+            {"joint_goals": (EXCLUSION_JOINT_GOAL,) * 2},
+            "Joint goal lists must not contain duplicates",
+            id="duplicate-joint-goal",
+        ),
+        pytest.param(
+            {
+                "joint_goals": (EXCLUSION_JOINT_GOAL,),
+                "exclude": {"joints": (EXCLUSION_JOINT_GOAL,)},
+            },
+            "joint_goals overlaps with exclude.joints",
+            id="joint-overlap",
+        ),
+    ],
+)
+def test_exclusion_task_params_invalid_configuration_raises_validation_error(
+    params, message
+):
+    with pytest.raises(ValidationError, match=message):
+        ExclusionTaskParams.model_validate(params)
+
+
+@pytest.mark.parametrize(
+    ("bounds", "message"),
+    [
+        pytest.param((0.4, 0.2), "must be ordered", id="reversed"),
+        pytest.param((0.2, float("inf")), "finite", id="non-finite"),
+    ],
+)
+def test_exclusion_task_params_invalid_joint_range_raises_validation_error(
+    bounds, message
+):
+    goal = dict(EXCLUSION_JOINT_GOAL, position_range=bounds)
+    with pytest.raises(ValidationError, match=message):
+        ExclusionTaskParams.model_validate({"joint_goals": (goal,)})
+
+
+def test_build_task_retired_spatial_pick_raises_unknown_task():
+    with pytest.raises(KeyError, match="Unknown task name 'spatial_pick'"):
+        task_registry.build_task("spatial_pick")
+
+
+@pytest.mark.parametrize("layout", ["old_layout.json", "null"])
+def test_build_task_legacy_layout_field_raises_validation_error(
+    tmp_path, layout
+):
+    config = tmp_path / "task.yaml"
+    config.write_text(f"layout: {layout}\n", encoding="utf-8")
+
+    with pytest.raises(ValidationError, match="Fixed layout JSON support"):
+        task_registry.build_task(
+            "spatial_directions", resolver=Mock(), config_path=str(config)
+        )
+
+
+@pytest.mark.parametrize(
+    "yaml_path",
+    sorted((TASK_SUITE_ROOT / "manipulation").glob("*/configs/*.yaml")),
+    ids=lambda path: path.relative_to(TASK_SUITE_ROOT).as_posix(),
+)
+def test_task_yaml_camera_reset_shipped_config_defaults_disabled(yaml_path):
+    payload = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
+
+    assert payload["task"]["params"]["camera_reset"] == {
+        "enable": False,
+        "preset": "default_camera_pose",
+    }
+
+
+def test_build_task_camera_reset_configured_yaml_reaches_final_event_ranges(
+    tmp_path,
+):
+    payload = {
+        "scene": {"type": "plane_table"},
+        "embodiment": {"type": "panda_droid"},
+        "asset_configs": {"pick": {"filter": {}}},
+        "task": {
+            "params": {
+                "camera_reset": {
+                    "enable": True,
+                    "preset": "default_camera_pose",
+                    "pose_ranges": {"external": {"x": [-0.1, 0.2]}},
+                }
+            }
+        },
+    }
+    config_path = tmp_path / "camera_reset.yaml"
+    config_path.write_text(yaml.safe_dump(payload), encoding="utf-8")
+
+    class FixedAssetResolver:
+        def resolve(self, asset_configs):
+            del asset_configs
+            return {
+                "pick": RigidObjectSpec(
+                    name="target", usd_path="/tmp/target.usd"
+                )
+            }
+
+    orchard_env = task_registry.build_task(
+        "pick_category",
+        resolver=FixedAssetResolver(),
+        config_path=str(config_path),
+    )
+    env_cfg = orchard_env.to_isaac_env_cfg()
+
+    assert env_cfg.events.terms["camera_reset_event"].pose_ranges == {
+        "external": {"x": (-0.1, 0.2)},
+        "wrist": {
+            "x": (-0.002, 0.002),
+            "y": (-0.002, 0.002),
+            "z": (-0.002, 0.002),
+            "roll": (-0.01, 0.01),
+            "pitch": (-0.01, 0.01),
+            "yaw": (-0.01, 0.01),
+        },
+    }
 
 
 def _stub_task_def_with_config(yaml_path: str) -> type[TaskDefinition]:
@@ -218,43 +373,50 @@ def test_resolve_asset_configs_rejects_malformed_shape(
         cls.resolve_asset_configs()
 
 
-def test_registration_build_task_forwards_config_path(monkeypatch) -> None:
-    class _Stub(TaskDefinition):
-        namespace = "_stub_build_task"
-
-        @classmethod
-        def build(cls, resolver=None, config_path=None):  # pragma: no cover
-            del cls, resolver, config_path
-            raise NotImplementedError
-
-    resolver = object()
-    built_env = SimpleNamespace(
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        ({}, (30.0, 30.0)),
+        ({"record": {}}, (30.0, 30.0)),
+        ({"record": {"image_fps": 15}}, (15.0, 30.0)),
+        ({"record": {"data_fps": 20}}, (30.0, 20.0)),
+        ({"record": {"image_fps": 10, "data_fps": 25}}, (10.0, 25.0)),
+    ],
+)
+def test_build_task_record_yaml_applies_independent_rates(
+    tmp_path, payload, expected
+) -> None:
+    yaml_path = tmp_path / "task.yaml"
+    yaml_path.write_text(yaml.safe_dump(payload))
+    orchard_env = OrchardEnv(
+        embodiment=SimpleNamespace(),
         task=SimpleNamespace(instruction=None),
     )
-    recorded: list[tuple[object, str | None]] = []
-    monkeypatch.setitem(
-        task_registration._TASK_REGISTRY,
-        _Stub.namespace,
-        _Stub,
-    )
-    monkeypatch.setattr(
-        _Stub,
-        "build",
-        classmethod(
-            lambda cls, resolver=None, config_path=None: (
-                recorded.append((resolver, config_path)) or built_env
-            )
-        ),
-    )
 
+    class _Stub(TaskDefinition):
+        namespace = f"_stub_record_{tmp_path.name}"
+
+        @classmethod
+        def build(cls, resolver=None, config_path=None):
+            assert config_path == str(yaml_path)
+            return orchard_env
+
+    task_registration.register_task(_Stub)
     built = task_registration.build_task(
         _Stub.namespace,
-        resolver=resolver,
-        config_path="/tmp/custom.yaml",
+        config_path=str(yaml_path),
     )
 
-    assert built is built_env
-    assert recorded == [(resolver, "/tmp/custom.yaml")]
+    assert (built.record_image_fps, built.record_data_fps) == expected
+
+
+@pytest.mark.parametrize("field", ["image_fps", "data_fps"])
+@pytest.mark.parametrize("value", [0, -1, float("nan"), float("inf")])
+def test_task_config_record_invalid_frequency_raises_validation_error(
+    field, value
+):
+    with pytest.raises(ValidationError):
+        TaskDefinitionConfig(record={field: value})
 
 
 def test_registration_build_task_absent_instruction_binds_resolved_actor(

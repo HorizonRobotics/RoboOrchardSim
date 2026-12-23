@@ -63,6 +63,34 @@ def _write_metadata(path: Path, raw: dict) -> None:
     path.write_text(json.dumps(raw))
 
 
+@pytest.mark.parametrize("reference", ["tray", "missing"])
+def test_articulation_metadata_placement_regions_resolves_operation_references(
+    tmp_path, reference
+):
+    raw = _valid_metadata()
+    raw["placement_regions"] = [
+        {
+            "name": "tray",
+            "anchor_link": "tray_link",
+            "local_bounds": {"min": [-0.1, -0.1, 0], "max": [0.1, 0.1, 0]},
+        }
+    ]
+    raw["articulation"]["joints"][0]["operations"]["open"][
+        "placement_regions"
+    ] = [reference]
+    path = tmp_path / "metadata.json"
+    _write_metadata(path, raw)
+    if reference == "missing":
+        with pytest.raises(ValueError, match="unknown placement"):
+            load_articulation_metadata(str(path))
+    else:
+        metadata = load_articulation_metadata(str(path))
+        assert (
+            metadata.placement_regions[0].anchor_link,
+            get_operation(metadata.joints, "lid", "open").placement_regions,
+        ) == ("tray_link", ("tray",))
+
+
 def test_load_articulation_metadata_valid_file_returns_typed_values(
     tmp_path: Path,
 ) -> None:

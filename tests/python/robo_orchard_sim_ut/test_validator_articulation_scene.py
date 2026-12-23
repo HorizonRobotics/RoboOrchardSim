@@ -16,6 +16,7 @@
 
 """Behavioral tests for scene-wide articulation facts and role selection."""
 
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -377,6 +378,61 @@ def test_contact_checker_articulation_link_forces_return_expected_facts(
     env.scene["sensors/gripper_contact_0_1"] = _FakeContactSensor(
         second_force, (0.02, 0.0, 0.0)
     )
+
+    metrics = ContactChecker().evaluate(env, context, scope)
+
+    target = SceneBodyKey("objects/laptop", "lid_link")
+    assert (
+        metrics.unary["contacted"][target],
+        metrics.unary["grasped"][target],
+    ) == expected
+
+
+@pytest.mark.parametrize(
+    ("active", "expected"),
+    [
+        ({}, (False, False)),
+        ({1: -1.0}, (True, False)),
+        ({3: 1.0}, (True, False)),
+        ({0: -1.0, 2: 1.0}, (True, True)),
+        ({0: -1.0, 3: 1.0}, (True, True)),
+        ({1: -1.0, 2: 1.0}, (True, True)),
+        ({1: -1.0, 3: 1.0}, (True, True)),
+        ({0: -1.0, 1: 1.0}, (True, False)),
+        ({1: -1.0, 3: -1.0}, (True, False)),
+        ({1: -0.005, 3: 0.005}, (False, False)),
+    ],
+    ids=[
+        "none",
+        "left-knuckle",
+        "right-knuckle",
+        "finger-finger",
+        "finger-knuckle",
+        "knuckle-finger",
+        "knuckle-knuckle",
+        "same-side",
+        "same-direction",
+        "below-threshold",
+    ],
+)
+def test_contact_checker_multiple_bodies_returns_opposing_side_facts(
+    active: dict[int, float], expected: tuple[bool, bool]
+) -> None:
+    env, context, scope, _ = _runtime()
+    context.robot = replace(
+        context.robot,
+        gripper_body_groups=(
+            (
+                ("left_finger", "left_knuckle"),
+                ("right_finger", "right_knuckle"),
+            ),
+        ),
+    )
+    for index in range(4):
+        env.scene[f"sensors/gripper_contact_0_{index}"] = _FakeContactSensor(
+            (active.get(index, 0.0), 0.0, 0.0),
+            (-0.02 if index < 2 else 0.02, 0.0, 0.0),
+        )
 
     metrics = ContactChecker().evaluate(env, context, scope)
 

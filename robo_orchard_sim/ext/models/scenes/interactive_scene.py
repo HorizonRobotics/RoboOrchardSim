@@ -16,7 +16,9 @@
 
 
 import os
+import re
 import warnings
+from pathlib import Path
 from typing import Any
 
 from isaaclab.assets import (
@@ -29,15 +31,38 @@ from isaaclab.sensors import (
     SensorBase,
 )
 
+from robo_orchard_sim.ext.cfg_wrappers.assets_cfg import AssetBaseCfg
 from robo_orchard_sim.ext.cfg_wrappers.scenes_cfg import InteractiveSceneCfg
 from robo_orchard_sim.ext.models.assets.asset_cfg import GroupAssetCfg
 from robo_orchard_sim.ext.models.assets.xform_asset import XFormPrimAsset
 from robo_orchard_sim.ext.models.prim import PrimClassCfg, PrimType
+from robo_orchard_sim.utils.generated_usd import ReceiverBounds
 
 __all__ = [
     "InteractiveScene",
     "InteractiveSceneCfg",
 ]
+
+
+def compose_generated_source(stage, source_path: str) -> None:
+    """Compose a source read-only, preserving its relative asset references."""
+    from pxr import Sdf, Usd
+
+    path = str(Path(source_path).resolve())
+    source = Sdf.Layer.FindOrOpen(path)
+    if source is None:
+        raise ValueError(f"Cannot open source USD: {path}")
+    root = stage.GetRootLayer()
+    if source.identifier in root.subLayerPaths:
+        raise ValueError("Source USD already composed in runtime stage")
+    for owned_path in ("/World/Objects", "/World/Background", "/World/light"):
+        if stage.GetPrimAtPath(owned_path):
+            raise ValueError(f"Source USD prim conflict: {owned_path}")
+    source_stage = Usd.Stage.Open(source)
+    if source_stage is None:
+        raise ValueError(f"Cannot compose source USD: {path}")
+    root.subLayerPaths.append(source.identifier)
+    stage.SetEditTarget(stage.GetSessionLayer())
 
 
 class InteractiveScene(InteractiveSceneBase):
@@ -84,6 +109,72 @@ class InteractiveScene(InteractiveSceneBase):
             )
 
     def _add_entities_from_cfg(self):
+        source = self.cfg.__dict__.pop("usd_source", None)
+        try:
+            if source is not None:
+                if self.cfg.num_envs != 1:
+                    raise ValueError("Generated USD scenes require num_envs=1")
+                self._validated_scaled_receivers: set[tuple[str, str, int]] = (
+                    set()
+                )
+                compose_generated_source(self.stage, source.usd_path)
+                self._validate_source_asset_paths()
+            self._add_group_entities_from_cfg()
+        finally:
+            if source is not None:
+                self.cfg.__dict__["usd_source"] = source
+
+    def scaled_receiver_bounds_for(
+        self, scene_name: str, prim_path: str, env_idx: int
+    ) -> ReceiverBounds | None:
+        """Get fixed-scene bounds in the live receiver body frame."""
+        source = self.cfg.__dict__.get("usd_source")
+        if source is None:
+            return None
+        geometry = source.scaled_receivers.get(prim_path)
+        if geometry is None:
+            return None
+        if geometry.bounds is None:
+            raise ValueError(
+                f"{source.usd_path}: {prim_path}: {geometry.error}"
+            )
+        key = (scene_name, prim_path, env_idx)
+        if key not in self._validated_scaled_receivers:
+            receiver = self.rigid_objects.get(scene_name)
+            paths = (
+                receiver.root_physx_view.prim_paths
+                if receiver is not None
+                else ()
+            )
+            if env_idx >= len(paths) or paths[env_idx] != prim_path:
+                raise ValueError(
+                    f"{source.usd_path}: {prim_path}: "
+                    f"PhysX rigid body mismatch for {scene_name}"
+                )
+            self._validated_scaled_receivers.add(key)
+        return geometry.bounds
+
+    def _validate_source_asset_paths(self):
+        groups = self.cfg.__dict__.get("assets") or {}
+        configs = []
+        for value in self.cfg.__dict__.values():
+            if isinstance(value, PrimClassCfg):
+                configs.append(value)
+        for group in groups.values():
+            configs.extend(group.values())
+        for config in configs:
+            if not isinstance(config, AssetBaseCfg):
+                continue
+            if config.spawn is None:
+                continue
+            pattern = config.prim_path.format(ENV_REGEX_NS=self.env_regex_ns)
+            for prim in self.stage.Traverse():
+                if re.fullmatch(pattern, str(prim.GetPath())):
+                    raise ValueError(
+                        f"Source USD asset prim conflict: {pattern}"
+                    )
+
+    def _add_group_entities_from_cfg(self):
         """Add entities from the cfg.
 
         This method extends the base class method to support GroupAssetCfg.

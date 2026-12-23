@@ -22,6 +22,10 @@ from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from typing import Any, Mapping, Protocol
 
+from robo_orchard_sim.orchard_env.camera_mode import (
+    CameraMode,
+    parse_camera_mode,
+)
 from robo_orchard_sim.pipeline.evaluator.base import (
     RESAMPLE_ATTEMPT_MULTIPLIER,
 )
@@ -72,8 +76,13 @@ class EvaluationShard:
     fallback_seed_count: int
     episodes_per_scene: int
     scene_seeds: tuple[int, ...] | None = None
+    camera_mode: CameraMode = "native"
+    negative_validation: bool = False
 
     def __post_init__(self) -> None:
+        parse_camera_mode(self.camera_mode, field="shard camera_mode")
+        if not isinstance(self.negative_validation, bool):
+            raise ValueError("shard negative_validation must be a boolean")
         if self.scene_seeds is not None:
             # JSON manifests encode tuples as arrays.
             object.__setattr__(self, "scene_seeds", tuple(self.scene_seeds))
@@ -81,6 +90,8 @@ class EvaluationShard:
     def to_payload(self) -> dict[str, Any]:
         """Return a JSON-serializable shard representation."""
         payload = asdict(self)
+        if self.camera_mode == "native":
+            payload.pop("camera_mode")
         if self.scene_seeds is None:
             payload.pop("scene_seeds")
         else:
@@ -122,14 +133,23 @@ def build_evaluation_shards(
     shards_per_config: int,
     episodes_per_scene: int = 1,
     scene_seeds: Sequence[int] | None = None,
+    config_seed_scope: tuple[int, int] | None = None,
 ) -> list[EvaluationShard]:
-    """Split every config's episode range into deterministic scene shards."""
+    """Split config episode ranges into deterministic scene shards.
+
+    The seed scope gives the offset of the first config in the plan and the
+    total config count for the named task, independent of execution grouping.
+    """
     if shards_per_config < 1:
         raise ValueError("shards_per_config must be positive")
     if episodes_per_scene < 1:
         raise ValueError("episodes_per_scene must be positive")
     if plan.episodes_per_config < 1:
         raise ValueError("plan episodes_per_config must be positive")
+    if config_seed_scope is not None and (
+        len(plan.groups) != 1 or scene_seeds is not None
+    ):
+        raise ValueError("a config seed scope requires one numeric-seed group")
     if scene_seeds is not None:
         if sum(len(group.configs) for group in plan.groups) != 1:
             raise ValueError("explicit scene seeds require a single config")
@@ -140,11 +160,38 @@ def build_evaluation_shards(
 
     shards: list[EvaluationShard] = []
     for group in plan.groups:
-        fallback_seed_cursor = (
-            group.seed + len(group.configs) * plan.episodes_per_config
+        config_offset, config_count = config_seed_scope or (
+            0,
+            len(group.configs),
         )
+        fallback_seed_cursor = (
+            group.seed + config_count * plan.episodes_per_config
+        )
+        if config_seed_scope is not None:
+            if not (
+                group.configs
+                and 0 <= config_offset < config_count
+                and config_offset + len(group.configs) <= config_count
+            ):
+                raise ValueError("indexed config offset is outside its scope")
+            config_scene_count = -(
+                -plan.episodes_per_config // episodes_per_scene
+            )
+            fallback_per_config = _fallback_seed_count(config_scene_count)
+            seed_stop = (
+                fallback_seed_cursor + config_count * fallback_per_config
+            )
+            if not 0 <= group.seed < seed_stop <= 2**32:
+                raise ValueError(
+                    f"task {task_name!r}: candidate seed range "
+                    f"[{group.seed}, {seed_stop}) must fit in [0, 2**32)"
+                )
+            fallback_seed_cursor += config_offset * fallback_per_config
         for config_index, config_path in enumerate(group.configs):
-            config_seed = group.seed + config_index * plan.episodes_per_config
+            config_seed = (
+                group.seed
+                + (config_offset + config_index) * plan.episodes_per_config
+            )
             config_shards = _build_config_shards(
                 task_name=task_name,
                 task_type=plan.task,
@@ -164,6 +211,10 @@ def build_evaluation_shards(
             )
     _validate_unique_work(shards)
     return shards
+
+
+def _fallback_seed_count(scene_count: int) -> int:
+    return scene_count * (RESAMPLE_ATTEMPT_MULTIPLIER - 1)
 
 
 def _build_config_shards(
@@ -195,9 +246,7 @@ def _build_config_shards(
             episode_count - episode_offset,
         )
         fallback_seed_count = (
-            assigned_scenes * (RESAMPLE_ATTEMPT_MULTIPLIER - 1)
-            if scene_seeds is None
-            else 0
+            _fallback_seed_count(assigned_scenes) if scene_seeds is None else 0
         )
         shard_id = (
             f"{task_name}__{group_id}__config_{config_index:04d}"

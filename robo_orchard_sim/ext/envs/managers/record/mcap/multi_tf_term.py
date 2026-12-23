@@ -16,10 +16,6 @@
 
 from typing import Any, Sequence
 
-from foxglove_schemas_protobuf.FrameTransform_pb2 import FrameTransform
-from foxglove_schemas_protobuf.FrameTransforms_pb2 import FrameTransforms
-from foxglove_schemas_protobuf.Quaternion_pb2 import Quaternion
-from foxglove_schemas_protobuf.Vector3_pb2 import Vector3
 from google.protobuf.timestamp_pb2 import Timestamp
 from robo_orchard_core.datatypes.geometry import BatchFrameTransform
 
@@ -60,6 +56,13 @@ class McapMultiTFTerm(
         All subclasses should implement this method to return the observation.
 
         """
+        from foxglove_schemas_protobuf.FrameTransform_pb2 import FrameTransform
+        from foxglove_schemas_protobuf.FrameTransforms_pb2 import (
+            FrameTransforms,
+        )
+        from foxglove_schemas_protobuf.Quaternion_pb2 import Quaternion
+        from foxglove_schemas_protobuf.Vector3_pb2 import Vector3
+
         group = self._parse_data_from_dict(data, self._cfg.key)[self._cfg.key]
 
         flat: list[BatchFrameTransform] = []

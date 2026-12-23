@@ -36,7 +36,11 @@ from robo_orchard_sim.orchard_env.assets import (
 from robo_orchard_sim.orchard_env.assets.task_assets import TaskAssets
 from robo_orchard_sim.orchard_env.task_spec import RoleSpec
 from robo_orchard_sim.orchard_env.task_templates.task_base import TaskBase
+from robo_orchard_sim.orchard_env.task_templates.task_events import (
+    build_camera_reset_terms,
+)
 from robo_orchard_sim.orchard_env.task_templates.task_params import (
+    TaskCameraResetConfig,
     TaskLightResetConfig,
     TaskPoseResetConfig,
     TaskTextureResetConfig,
@@ -63,6 +67,7 @@ class ArticulatedTaskParams(Config):
     pose_reset: TaskPoseResetConfig = TaskPoseResetConfig()
     light_reset: TaskLightResetConfig | None = None
     texture_reset: TaskTextureResetConfig | None = None
+    camera_reset: TaskCameraResetConfig | None = None
 
 
 PRIMARY_ROLE = "primary"
@@ -254,6 +259,7 @@ class ArticulatedTaskBase(TaskBase):
                 variant_sort=texture_reset_cfg.variant_sort,
                 variant_index_range=texture_reset_cfg.variant_index_range,
             )
+        terms.update(build_camera_reset_terms(self.params.camera_reset))
         return EventManagerCfg(terms=terms)
 
     def build_instruction_context(

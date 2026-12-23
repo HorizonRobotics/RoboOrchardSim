@@ -28,4 +28,16 @@ __all__ = [
     "ManipulatorBinding",
     "PolicyBindingSchema",
     "PolicyRequirement",
+    "validate_policy_type",
 ]
+
+
+def validate_policy_type(policy_type: object) -> None:
+    """Reject model-specific policies with migration guidance."""
+    if policy_type not in ("dummy", "server"):
+        raise ValueError(
+            f"Unsupported simulator policy type {policy_type!r}. "
+            "Use 'dummy' for local tests, or set model_type: server and "
+            "supply a model_yaml with policy: server, host, and port to "
+            "connect to a remote WebSocket policy service."
+        )

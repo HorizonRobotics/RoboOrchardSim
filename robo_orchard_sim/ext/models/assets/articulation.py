@@ -28,6 +28,7 @@ from pxr import UsdPhysics
 
 from robo_orchard_sim.asset_manager.metadata.joint_operations import (
     JointOperationMeta,
+    PlacementRegionMeta,
 )
 from robo_orchard_sim.ext.cfg_wrappers.assets_cfg import (
     ArticulationCfg as _ArticulationCfg,
@@ -268,3 +269,4 @@ class ArticulationCfg(_ArticulationCfg[SpawnerCfgType_co, Articulation]):
     Empty for articulations spawned without task-facing metadata, such as
     robot embodiments.
     """
+    placement_regions: tuple[PlacementRegionMeta, ...] = ()

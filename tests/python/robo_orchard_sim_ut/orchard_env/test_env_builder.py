@@ -62,8 +62,17 @@ from robo_orchard_sim.orchard_env.assets.task_assets import TaskAssets
 from robo_orchard_sim.orchard_env.embodiments.dualarm_piper import (
     DualArmPiperEmbodiment,
 )
+from robo_orchard_sim.orchard_env.embodiments.dualarm_piperx import (
+    DualArmPiperXEmbodiment,
+)
 from robo_orchard_sim.orchard_env.embodiments.embodiment_base import (
     EmbodimentBase,
+)
+from robo_orchard_sim.orchard_env.embodiments.franka_panda import (
+    FrankaPandaEmbodiment,
+)
+from robo_orchard_sim.orchard_env.embodiments.panda_droid import (
+    PandaDroidEmbodiment,
 )
 from robo_orchard_sim.orchard_env.env_builder.builder import EnvBuilder
 from robo_orchard_sim.orchard_env.scene.plane_table_scene import (
@@ -77,8 +86,12 @@ from robo_orchard_sim.orchard_env.task_templates.place_a2b_task import (
     PlaceA2BTaskParams,
 )
 from robo_orchard_sim.orchard_env.task_templates.task_base import TaskBase
+from robo_orchard_sim.orchard_env.task_templates.task_events import (
+    build_camera_reset_terms,
+)
 from robo_orchard_sim.orchard_env.task_templates.task_params import (
     PoseRangeConfig,
+    TaskCameraResetConfig,
     TaskPoseResetConfig,
 )
 from robo_orchard_sim.task_components.role_registry import (
@@ -199,6 +212,75 @@ class DummyTask(TaskBase):
             criteria=[],
             criteria_name=[],
         )
+
+
+PANDA_CAMERA_MOUNTS = {
+    "cameras/ext1_camera": "external",
+    "cameras/ext2_camera": "external",
+    "cameras/wrist_camera": "wrist",
+}
+PIPER_CAMERA_MOUNTS = {
+    "cameras/static_camera": "external",
+    "cameras/vis_camera": "external",
+    "cameras/left_hand_camera": "wrist",
+    "cameras/right_hand_camera": "wrist",
+}
+CAMERA_EMBODIMENTS = (
+    (PandaDroidEmbodiment, PANDA_CAMERA_MOUNTS),
+    (FrankaPandaEmbodiment, PANDA_CAMERA_MOUNTS),
+    (DualArmPiperEmbodiment, PIPER_CAMERA_MOUNTS),
+    (DualArmPiperXEmbodiment, PIPER_CAMERA_MOUNTS),
+)
+
+
+class CameraResetTask(DummyTask):
+    def __init__(self, config):
+        super().__init__()
+        self.events = EventManagerCfg(terms=build_camera_reset_terms(config))
+
+    def get_event_cfg(self):
+        return self.events
+
+
+@pytest.mark.parametrize("embodiment_type,mounts", CAMERA_EMBODIMENTS)
+@pytest.mark.parametrize("enabled", [False, True])
+def test_embodiment_camera_mounts_enabled_state_returns_classification(
+    embodiment_type, mounts, enabled
+):
+    embodiment = embodiment_type(enable_cameras=enabled)
+
+    camera_cfgs = embodiment.get_assets_cfg().get("cameras", {})
+    actual = {
+        f"cameras/{name}": cfg.mount_type for name, cfg in camera_cfgs.items()
+    }
+    assert actual == (mounts if enabled else {})
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_env_builder_camera_type_ranges_pass_through_without_mutation(
+    enabled,
+):
+    config = TaskCameraResetConfig(
+        enable=True,
+        camera_pose_ranges={"cameras/special": {"x": (-0.01, 0.01)}},
+    )
+    task = CameraResetTask(config)
+    original = task.get_event_cfg().model_dump()
+    term = (
+        EnvBuilder(
+            scene=DummyScene(),
+            embodiment=PandaDroidEmbodiment(enable_cameras=enabled),
+            task=task,
+        )
+        .build()
+        .events.terms["camera_reset_event"]
+    )
+
+    assert (term.pose_ranges, term.camera_pose_ranges) == (
+        config.pose_ranges,
+        config.camera_pose_ranges,
+    )
+    assert task.get_event_cfg().model_dump() == original
 
 
 class RecordScene(DummyScene):
@@ -486,15 +568,40 @@ def _make_place_a2b_task() -> PlaceA2BTask:
     )
 
 
-def test_place_a2b_task_build_validator_reports_task_progress_order(
-    monkeypatch,
+@pytest.mark.parametrize("counterfactual", [False, True])
+@pytest.mark.parametrize(
+    "height,speed,offset", [(0.04, 0, 0), (0.3, 0.5, 0.6)]
+)
+def test_place_a2b_rigid_receiver_release_preserves_legacy_completion(
+    counterfactual, height, speed, offset
 ):
-    monkeypatch.setattr(
-        "robo_orchard_sim.task_components.validators.utils.is_object_center_in_obb",
-        lambda *_args, **_kwargs: env.allow_xy_match,
+    from types import SimpleNamespace
+
+    from pxr import Usd, UsdGeom, UsdPhysics
+
+    from robo_orchard_sim.task_components.instructions.base import (
+        InstructionWrapper,
     )
+
     env = _make_validator_env()
+    stage = Usd.Stage.CreateInMemory()
+    for name, size in (
+        ("pick_object", (0.04, 0.04, 0.04)),
+        ("place_object", (0.2, 0.2, 0.01)),
+    ):
+        cube = UsdGeom.Cube.Define(stage, f"/World/envs/env_0/{name}")
+        cube.CreateSizeAttr(1)
+        cube.AddTranslateOp().Set(
+            (offset if name == "pick_object" else 0, 0, 0)
+        )
+        cube.AddScaleOp().Set(size)
+        UsdPhysics.RigidBodyAPI.Apply(cube.GetPrim())
+        UsdPhysics.CollisionAPI.Apply(cube.GetPrim())
+    env.sim = SimpleNamespace(stage=stage)
+    env.scene.stage = stage
     task = _make_place_a2b_task()
+    if counterfactual:
+        task.instruction = InstructionWrapper("place_a2b_generic_object")
     role_registry = RoleRegistry()
     role_registry.bind_one(
         0,
@@ -546,12 +653,21 @@ def test_place_a2b_task_build_validator_reports_task_progress_order(
     contacted = validator.evaluate(env)
     second_sensor.set_force(target_path, (1.0, 0.0, 0.0), (0.04, 0.0, 0.0))
     grasped = validator.evaluate(env)
-    pick_object.set_position((0.02, 0.0, 0.04))
+    pick_object.set_position((0.02, 0.0, height))
     lifted = validator.evaluate(env)
-    env.allow_xy_match = True
+    pick_object.data.root_lin_vel_w[0, 0] = speed
+    env.scene["objects/place_object"].set_position((0.02, 0.0, 0.0))
     matched_xy = validator.evaluate(env)
     robot.set_gripper_positions(left=0.05, right=0.05)
+    first_sensor.set_force(target_path, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+    second_sensor.set_force(target_path, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
     completed = validator.evaluate(env)
+
+    if counterfactual:
+        assert not matched_xy.metrics["criteria_reached"]["any_placed"]
+        assert completed.metrics["criteria_reached"]["any_placed"]
+        assert validator.finalize().success
+        return
 
     assert list(initial.metrics["criteria_reached"]) == [
         "reach_pick",
@@ -828,26 +944,31 @@ def test_env_builder_merges_record_cfg_fragments_into_env_cfg(tmp_path):
     }
 
 
-def test_env_builder_retimes_record_terms_to_the_scene_clock(tmp_path):
-    class FastScene(RecordScene):
-        def __init__(self):
-            super().__init__(render_fps=15, step_fps=60)
-
-    env_cfg = EnvBuilder(
-        scene=FastScene(),
+@pytest.mark.parametrize("scene_fps", [30, 60])
+@pytest.mark.parametrize(
+    ("rates", "expected"),
+    [
+        ({}, (30.0, 30.0)),
+        ({"record_image_fps": 10, "record_data_fps": 20}, (10.0, 20.0)),
+    ],
+)
+def test_orchard_env_record_rates_ignore_scene_clock_and_preserve_metadata(
+    scene_fps, rates, expected
+):
+    orchard = OrchardEnv(
+        scene=RecordScene(render_fps=scene_fps, step_fps=scene_fps),
         embodiment=DummyEmbodiment(),
         task=DummyTask(),
-        record_file_path=str(tmp_path),
-    ).build()
-
-    assert env_cfg.records is not None
+        **rates,
+    )
+    env_cfg = orchard.to_isaac_env_cfg()
     terms = env_cfg.records.terms
-    # Images follow the render clock; everything else that samples per
-    # step follows the simulation clock, whatever the term declared.
-    assert terms["scene_rgb"].fps == 15.0
-    assert terms["object_tf_term"].fps == 60.0
-    # Episode metadata is written once and never consults fps.
-    assert terms["meta_dict_term"].fps == 1.0
+
+    assert (
+        terms["scene_rgb"].fps,
+        terms["object_tf_term"].fps,
+        terms["meta_dict_term"].fps,
+    ) == (*expected, 1.0)
 
 
 def test_env_builder_uses_noop_controller_when_configured(tmp_path):
@@ -871,10 +992,77 @@ def test_env_builder_records_task_owned_terms_by_default():
     ).build()
 
     assert env_cfg.records is not None
-    # Every task records episode metadata, and one that owns objects
-    # also records their per-frame poses; both come from ``TaskBase``.
-    assert set(env_cfg.records.terms) == {"meta_dict_term", "object_tf_term"}
+    assert set(env_cfg.records.terms) == {
+        "meta_dict_term",
+        "step_data_term",
+        "object_tf_term",
+    }
     assert isinstance(env_cfg.records.controller, NoOpRecordControllerCfg)
+
+
+def test_env_builder_default_step_data_term_uses_step_payload():
+    env_cfg = EnvBuilder(
+        scene=DummyScene(),
+        embodiment=DummyEmbodiment(),
+        task=DummyTask(),
+    ).build()
+
+    term = env_cfg.records.terms["step_data_term"]
+    assert (term.topic, term.key, term.record_mode) == (
+        "/step_data",
+        "step/data",
+        "step",
+    )
+
+
+@pytest.mark.parametrize(
+    "embodiment_type",
+    [
+        PandaDroidEmbodiment,
+        FrankaPandaEmbodiment,
+        DualArmPiperEmbodiment,
+        DualArmPiperXEmbodiment,
+    ],
+)
+def test_orchard_env_rgb_only_removes_depth_across_embodiments(
+    embodiment_type,
+):
+    task = OrchardEnv(
+        scene=DummyScene(),
+        embodiment=embodiment_type(enable_cameras=True),
+        task=DummyTask(),
+    ).configure_recording()
+    native = task.to_isaac_env_cfg()
+    task.configure_camera_mode("rgb_only")
+    rgb_only = task.to_isaac_env_cfg()
+    camera_outputs = {
+        name: camera.data_types
+        for name, camera in rgb_only.scene.assets["cameras"].items()
+    }
+    expected_record_terms = {
+        name
+        for name, term in native.records.terms.items()
+        if not isinstance(term, McapImageTermCfg)
+        or "/depth_image/" not in term.topic
+    }
+    native_bindings = task.embodiment.get_policy_binding_schema().camera_slots
+    effective_bindings = task.get_policy_binding_schema().camera_slots
+    expected_bindings = {
+        name: (slot.rgb, False, slot.intrinsic, slot.pose)
+        for name, slot in native_bindings.items()
+    }
+    assert (
+        camera_outputs,
+        set(rgb_only.records.terms),
+        {
+            name: (slot.rgb, slot.depth, slot.intrinsic, slot.pose)
+            for name, slot in effective_bindings.items()
+        },
+    ) == (
+        {name: ["rgb"] for name in native.scene.assets["cameras"]},
+        expected_record_terms,
+        expected_bindings,
+    )
 
 
 def test_orchard_env_defaults_recording_to_noop_controller():
@@ -1189,102 +1377,3 @@ def test_dualarm_piper_image_record_terms_cover_rgb_depth_calibration():
         assert term_cfg.topic == expected_topic
         assert term_cfg.frame_id == expected_frame_id
         assert term_cfg.mode == expected_mode
-
-
-# ----- layout_builder integration -----------------------------------------
-
-
-def _layout_builder_with_one_role(role: str = "pick"):
-    """Build a LayoutBuilder containing one episode for ``role``."""
-    from robo_orchard_sim.orchard_env.layout.builder import LayoutBuilder
-    from robo_orchard_sim.orchard_env.layout.loader import (
-        Layout,
-        LayoutObject,
-        LayoutSequence,
-    )
-
-    layout = Layout(
-        objects={
-            role: LayoutObject(
-                category="apple",
-                position=(0.0, 0.0, 0.0),
-                rotation=(1.0, 0.0, 0.0, 0.0),
-            )
-        },
-        raw={},
-    )
-    return LayoutBuilder(
-        layouts=LayoutSequence(entries=[layout], raw=[]),
-        scene_name_by_role={role: "objects/pick"},
-    )
-
-
-def test_env_builder_with_layout_builder_injects_layout_reset():
-    """Layout-mode env_cfg.events contains the layout_reset term."""
-    builder = _layout_builder_with_one_role()
-    env_cfg = EnvBuilder(
-        scene=DummyScene(),
-        embodiment=DummyEmbodiment(),
-        task=DummyTask(),
-        layout_builder=builder,
-    ).build()
-
-    assert "layout_reset" in env_cfg.events.terms
-
-
-def test_env_builder_without_layout_builder_uses_task_event_cfg():
-    """Sampler-mode env_cfg.events comes from the task (no layout_reset)."""
-    env_cfg = EnvBuilder(
-        scene=DummyScene(),
-        embodiment=DummyEmbodiment(),
-        task=DummyTask(),
-    ).build()
-
-    assert "layout_reset" not in env_cfg.events.terms
-
-
-def test_layout_builder_apply_to_drops_pose_reset_keeps_others():
-    """Pose-reset terms are shadowed by layout; other terms survive."""
-    from unittest.mock import MagicMock
-
-    from robo_orchard_sim.ext.envs.managers.events.pose_reset import (
-        PoseResetTermCfg,
-    )
-
-    builder = _layout_builder_with_one_role()
-    pose_term = MagicMock(spec=PoseResetTermCfg)
-    light_term = MagicMock()
-    task_event_cfg = EventManagerCfg(
-        terms={
-            "random_pose_event": pose_term,
-            "light_randomization": light_term,
-        }
-    )
-
-    merged = builder.apply_to(task_event_cfg)
-
-    assert set(merged.terms) == {"light_randomization", "layout_reset"}
-
-
-def test_orchard_env_num_episodes_with_layout_builder():
-    """OrchardEnv.num_episodes reads layout_builder.num_episodes."""
-    from robo_orchard_sim.orchard_env.orchard_env import OrchardEnv
-
-    env = OrchardEnv(
-        scene=DummyScene(),
-        embodiment=DummyEmbodiment(),
-        task=DummyTask(),
-        layout_builder=_layout_builder_with_one_role(),
-    )
-    assert env.num_episodes == 1
-
-
-def test_orchard_env_num_episodes_without_layout_builder_is_none():
-    from robo_orchard_sim.orchard_env.orchard_env import OrchardEnv
-
-    env = OrchardEnv(
-        scene=DummyScene(),
-        embodiment=DummyEmbodiment(),
-        task=DummyTask(),
-    )
-    assert env.num_episodes is None

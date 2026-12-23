@@ -206,8 +206,14 @@ class CounterfactualStageRelationSelector:
         completed_stage: str,
         object_role: str,
         relation_metric: str,
+        subject_metrics: tuple[str, ...] = (),
+        excluded_subject_metrics: tuple[str, ...] = (),
+        global_metrics: tuple[str, ...] = (),
+        dwell_steps: int = 1,
     ) -> None:
         tracker.validate_stage(completed_stage)
+        if dwell_steps < 1:
+            raise ValueError("dwell_steps must be >= 1.")
         relations = tracker.metric_store.scope.relation_pairs(
             tracker.role_id,
             object_role,
@@ -221,27 +227,62 @@ class CounterfactualStageRelationSelector:
         self.completed_stage = completed_stage
         self.relations = relations
         self.relation_metric = relation_metric
+        self.subject_metrics = subject_metrics
+        self.excluded_subject_metrics = excluded_subject_metrics
+        self.global_metrics = global_metrics
+        self.dwell_steps = dwell_steps
+        self._streaks: dict[tuple[int, EntityId, EntityId], int] = {}
+        self._observed_metrics: dict[int, object] = {}
+        self._matches: dict[int, bool] = {}
 
     def __call__(self, env, env_idx: int = 0) -> bool:
         del env
+        current = self.tracker.metric_store.current
+        if self._observed_metrics.get(env_idx) is current:
+            return self._matches[env_idx]
         completed = set(
             self.tracker.completed_entities(
                 self.completed_stage,
                 env_idx=env_idx,
             )
         )
-        current_relations = self.tracker.metric_store.current.binary.get(
+        current_relations = current.binary.get(
             self.relation_metric,
             {},
         )
-        return any(
-            subject in completed
-            and current_relations.get((subject, object_), False)
-            for subject, object_ in self.relations
+        globals_met = all(
+            current.global_values.get(metric, False)
+            for metric in self.global_metrics
         )
+        matched = False
+        for subject, object_ in self.relations:
+            pair_met = (
+                globals_met
+                and subject in completed
+                and current_relations.get((subject, object_), False)
+                and all(
+                    current.unary.get(metric, {}).get(subject, False)
+                    for metric in self.subject_metrics
+                )
+                and all(
+                    not current.unary.get(metric, {}).get(subject, False)
+                    for metric in self.excluded_subject_metrics
+                )
+            )
+            key = (env_idx, subject, object_)
+            self._streaks[key] = (
+                self._streaks.get(key, 0) + 1 if pair_met else 0
+            )
+            matched |= self._streaks[key] >= self.dwell_steps
+        self._observed_metrics[env_idx] = current
+        self._matches[env_idx] = matched
+        return matched
 
     def reset(self) -> None:
         """Clear the shared stage state."""
+        self._streaks.clear()
+        self._observed_metrics.clear()
+        self._matches.clear()
         self.tracker.reset()
 
 

@@ -1,0 +1,38 @@
+# Set ORCHARD_ASSET to the absolute path of the downloaded asset root.
+# If the index came from another machine, rebuild it once for local paths:
+# python -m robo_orchard_sim.asset_manager.registry.build_index \
+#   --asset-root "${ORCHARD_ASSET}/OBJECTS_v05"
+# Run from the sim repository root:
+#   python3 examples/manipulation-app/scripts/eval_policy.py \
+#       --eval-config examples/manipulation-app/configs/composite.yaml \
+#       --output-dir eval_result/composite_eval \
+#       --gpus 0,1,2,3
+policy:
+  model_type: server
+  model_yaml: robo_orchard_sim/policy/configs/server.yaml
+
+defaults:
+  asset_root: ${ORCHARD_ASSET}/OBJECTS_v05
+  episode_num: 1
+  max_steps: 1500
+  seed: 100000
+  negative_validation: true
+
+task_indexes:
+  - task_name: multi_pnp_full
+    yaml: &multi_pnp_indexes
+      - ${ORCHARD_ASSET}/configs/tasks/composite/multi_pnp/task_index.yaml
+    instruction_mode: full
+
+  - task_name: multi_pnp_subtask
+    yaml: *multi_pnp_indexes
+    instruction_mode: subtask
+
+  - task_name: articulated_pnp_full
+    yaml: &articulated_pnp_indexes
+      - ${ORCHARD_ASSET}/configs/tasks/composite/articulated_pnp/task_index.yaml
+    instruction_mode: full
+
+  - task_name: articulated_pnp_subtask
+    yaml: *articulated_pnp_indexes
+    instruction_mode: subtask

@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 import math
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, Sequence
 
 import numpy as np
@@ -25,6 +27,7 @@ from robo_orchard_sim.task_components.validators.base import GripperRange
 from robo_orchard_sim.task_components.validators.contact_binding import (
     ContactBinding,
     ContactFilterKey,
+    FingerContact,
     GripperContactPair,
     gripper_contact_sensors,
 )
@@ -42,6 +45,8 @@ from robo_orchard_sim.task_components.validators.physical_entity import (
     iter_articulation_bodies,
     iter_articulation_joints,
     resolve_body_id,
+    resolve_joint_id,
+    resolve_placement_region,
     resolve_rigid_body_prim_path,
 )
 from robo_orchard_sim.task_components.validators.role_scope import (
@@ -159,15 +164,14 @@ class SceneCheckerSuite:
             checker.reset()
 
 
-def _entity_is_reached(
+def _tcp_distances(
     env,
     entity_id: EntityId,
     *,
-    threshold: float,
     tcp_positions: torch.Tensor,
     collision_bounds: CollisionBodyBounds,
     env_idx: int = 0,
-) -> bool:
+) -> torch.Tensor:
     """Check TCP proximity using link bounds or a root entity's position."""
     if isinstance(entity_id, SceneBodyKey):
         distances = collision_bounds.distances(
@@ -178,23 +182,7 @@ def _entity_is_reached(
         distances = torch.linalg.vector_norm(
             tcp_positions - target_position, dim=-1
         )
-    return bool((distances < threshold).any())
-
-
-def _entity_is_lifted(
-    env,
-    entity_id: EntityId,
-    *,
-    context: "ValidatorContext",
-    threshold: float,
-    env_idx: int = 0,
-) -> bool:
-    """Return whether one entity rose above its settled initial height."""
-    if not isinstance(entity_id, str):
-        raise TypeError("Lift checking currently requires a root entity.")
-    target_position = entity_position(env, entity_id, env_idx)
-    init_height = context.init_state_of(entity_id, env_idx)[2]
-    return bool((target_position[2] - init_height).item() > threshold)
+    return distances
 
 
 # ---------------------------------------------------------------------
@@ -221,6 +209,22 @@ class ReachChecker:
         env_idx: int = 0,
     ) -> SceneMetrics:
         """Return one ``reached`` value per scoped entity."""
+        return self.classify(self.distances(env, context, scope, env_idx))
+
+    def classify(
+        self, distances: Mapping[EntityId, torch.Tensor]
+    ) -> SceneMetrics:
+        """Apply this checker threshold to a shared distance frame."""
+        return SceneMetrics(
+            unary={
+                "reached": {
+                    key: bool((values < self.threshold).any())
+                    for key, values in distances.items()
+                }
+            }
+        )
+
+    def distances(self, env, context, scope, env_idx=0):
         robot = context.robot
         if robot is None:
             raise ValueError("Reach checking requires robot metadata.")
@@ -228,28 +232,22 @@ class ReachChecker:
             raise ValueError("robot_name is required for reach checker.")
         tcp_positions = robot.tcp_positions_w(env, env_idx)
 
-        reached: dict[EntityId, bool] = {}
-        for entity_id in scope.entities:
-            if isinstance(entity_id, SceneJointKey):
-                continue
-            reached[entity_id] = _entity_is_reached(
+        entities = dict.fromkeys(scope.entities)
+        entities.update(
+            (component.body_key, None)
+            for component in iter_articulation_bodies(env, scope)
+        )
+        return {
+            entity_id: _tcp_distances(
                 env,
                 entity_id,
-                threshold=self.threshold,
                 tcp_positions=tcp_positions,
                 collision_bounds=self.collision_bounds,
                 env_idx=env_idx,
             )
-        for component in iter_articulation_bodies(env, scope):
-            reached[component.body_key] = _entity_is_reached(
-                env,
-                component.body_key,
-                threshold=self.threshold,
-                tcp_positions=tcp_positions,
-                collision_bounds=self.collision_bounds,
-                env_idx=env_idx,
-            )
-        return SceneMetrics(unary={"reached": reached})
+            for entity_id in entities
+            if not isinstance(entity_id, SceneJointKey)
+        }
 
     def reset(self) -> None:
         """Clear cached geometry for the next scene or episode."""
@@ -257,10 +255,13 @@ class ReachChecker:
 
 
 class LiftChecker:
-    """Observe lift facts for every entity in an interaction scope."""
+    """Observe lift facts for the whole scope or one role."""
 
-    def __init__(self, threshold: float = 0.05) -> None:
+    def __init__(
+        self, threshold: float = 0.05, *, role_id: str | None = None
+    ) -> None:
         self.threshold = threshold
+        self.role_id = role_id
 
     def evaluate(
         self,
@@ -269,18 +270,30 @@ class LiftChecker:
         scope: RoleScope,
         env_idx: int = 0,
     ) -> SceneMetrics:
-        """Return one ``lifted`` value per scoped entity."""
+        """Return one ``lifted`` value per entity in the selected domain."""
+        entities = (
+            scope.entities
+            if self.role_id is None
+            else scope.entities_for_role(self.role_id)
+        )
+        if any(not isinstance(entity, str) for entity in entities):
+            raise TypeError("Lift checking currently requires a root entity.")
+        heights = {
+            entity: entity_position(env, entity, env_idx)[2]
+            for entity in entities
+        }
+        return self.classify(heights, context, env_idx)
+
+    def classify(self, heights, context, env_idx=0):
+        """Compare current heights to the evaluation baseline."""
         return SceneMetrics(
             unary={
                 "lifted": {
-                    entity_id: _entity_is_lifted(
-                        env,
-                        entity_id,
-                        context=context,
-                        threshold=self.threshold,
-                        env_idx=env_idx,
-                    )
-                    for entity_id in scope.entities
+                    entity_id: (
+                        height - context.init_state_of(entity_id, env_idx)[2]
+                    ).item()
+                    > self.threshold
+                    for entity_id, height in heights.items()
                 }
             }
         )
@@ -295,16 +308,23 @@ class LiftChecker:
 
 
 class JointStateChecker:
-    """Observe position and, for bounded joints, normalized fraction."""
+    """Observe positions, fractions and optional inclusive range checks."""
 
     def __init__(
         self,
         *,
         position_metric: str = "joint_position",
         fraction_metric: str = "joint_fraction",
+        joint_keys: Sequence[SceneJointKey] | None = None,
+        position_ranges: Mapping[SceneJointKey, tuple[float, float]]
+        | None = None,
     ) -> None:
         self.position_metric = position_metric
         self.fraction_metric = fraction_metric
+        self.joint_keys = None if joint_keys is None else tuple(joint_keys)
+        self.position_ranges = (
+            None if position_ranges is None else dict(position_ranges)
+        )
 
     def evaluate(
         self,
@@ -317,29 +337,59 @@ class JointStateChecker:
         del context
         positions: dict[EntityId, float] = {}
         fractions: dict[EntityId, float] = {}
-        for component in iter_articulation_joints(env, scope):
-            data = component.articulation.data
-            position = float(data.joint_pos[env_idx, component.joint_id])
-            limits = data.joint_pos_limits[env_idx, component.joint_id]
+        in_range: dict[EntityId, bool] = {}
+        for key, articulation, joint_id in self._joint_components(env, scope):
+            data = articulation.data
+            measured = data.joint_pos[env_idx, joint_id]
+            bounds = (
+                None
+                if self.position_ranges is None
+                else self.position_ranges.get(key)
+            )
+            if bounds is not None:
+                minimum, maximum = bounds
+                in_range[key] = bool(
+                    (measured >= minimum) & (measured <= maximum)
+                )
+            position = float(measured)
+            limits = data.joint_pos_limits[env_idx, joint_id]
             lower = float(limits[0])
             upper = float(limits[1])
-            positions[component.joint_key] = position
+            positions[key] = position
             if not math.isfinite(lower) or not math.isfinite(upper):
                 continue
             span = upper - lower
             if span <= 0.0:
                 raise ValueError(
-                    f"Joint '{component.joint_key.joint_name}' on "
-                    f"'{component.joint_key.scene_name}' has invalid limits "
+                    f"Joint '{key.joint_name}' on '{key.scene_name}' "
+                    "has invalid limits "
                     f"[{lower}, {upper}]."
                 )
-            fractions[component.joint_key] = (position - lower) / span
+            fractions[key] = (position - lower) / span
         return SceneMetrics(
+            unary=(
+                {"joint_in_range": in_range}
+                if self.position_ranges is not None
+                else {}
+            ),
             values={
                 self.position_metric: positions,
                 self.fraction_metric: fractions,
-            }
+            },
         )
+
+    def _joint_components(self, env, scope):
+        if self.joint_keys is None:
+            for component in iter_articulation_joints(env, scope):
+                yield (
+                    component.joint_key,
+                    component.articulation,
+                    component.joint_id,
+                )
+        else:
+            for key in self.joint_keys:
+                articulation = env.scene[key.scene_name]
+                yield key, articulation, resolve_joint_id(articulation, key)
 
     def reset(self) -> None:
         """Articulation joint state checking is stateless."""
@@ -389,11 +439,23 @@ def _is_within_xy(
 ) -> bool:
     from robo_orchard_sim.task_components.validators.utils import (
         is_object_center_in_obb,
+        point_in_obb_bounds,
     )
 
     subject_pos = entity_position(env, subject_id, env_idx).cpu().numpy()
     object_pose_array = entity_pose_array(env, object_id)
     object_prim_path = entity_prim_path(env, object_id, env_idx)
+    if isinstance(object_id, str):
+        lookup_bounds = getattr(env.scene, "scaled_receiver_bounds_for", None)
+        if lookup_bounds is not None:
+            bounds = lookup_bounds(object_id, object_prim_path, env_idx)
+            if bounds is not None:
+                return point_in_obb_bounds(
+                    object_pose_array[env_idx],
+                    subject_pos,
+                    np.asarray(bounds[0]),
+                    np.asarray(bounds[1]),
+                )
     return is_object_center_in_obb(
         env.scene.stage,
         object_prim_path,
@@ -482,6 +544,91 @@ class WithinXYChecker:
 
     def reset(self) -> None:
         """XY containment checking is stateless."""
+
+
+class PlacementGeometryChecker:
+    """Observe receiver-local box-center XY and box-bottom height.
+
+    This is a geometric approximation, not proof of physical support.
+    """
+
+    def __init__(
+        self,
+        subject_role: str,
+        object_role: str,
+        *,
+        height_tolerance: float = 0.02,
+        region_upper_tolerance: float = 0.002,
+        metric_name: str = "placement_geometry",
+        xy_metric_name: str = "within_xy",
+    ) -> None:
+        if not math.isfinite(height_tolerance) or height_tolerance < 0:
+            raise ValueError("height_tolerance must be finite and >= 0.")
+        if (
+            not math.isfinite(region_upper_tolerance)
+            or region_upper_tolerance < 0
+        ):
+            raise ValueError("region_upper_tolerance must be finite and >= 0.")
+        self.subject_role = subject_role
+        self.object_role = object_role
+        self.height_tolerance = height_tolerance
+        self.region_upper_tolerance = region_upper_tolerance
+        self.metric_name = metric_name
+        self.xy_metric_name = xy_metric_name
+        self.bounds = CollisionBodyBounds()
+
+    def evaluate(
+        self,
+        env,
+        context: "ValidatorContext",
+        scope: RoleScope,
+        env_idx: int = 0,
+    ) -> SceneMetrics:
+        """Return geometry facts for every candidate object/receiver pair."""
+        del context
+        relations = {}
+        xy_relations = {}
+        for subject, receiver in _relation_pairs(
+            scope, self.subject_role, self.object_role
+        ):
+            lower, upper = self.bounds.bounds_in_frame(
+                env, subject, receiver, env_idx
+            )
+            upper_tolerance = self.height_tolerance
+            if (
+                isinstance(receiver, SceneBodyKey)
+                and receiver.placement_region is not None
+            ):
+                region = resolve_placement_region(env, receiver)
+                receiver_lower = lower.new_tensor(region.local_bounds.min)
+                receiver_upper = lower.new_tensor(region.local_bounds.max)
+                upper_tolerance = self.region_upper_tolerance
+            else:
+                receiver_lower, receiver_upper = self.bounds.local_bounds(
+                    env, receiver, env_idx
+                )
+            center_xy = (lower[:2] + upper[:2]) / 2
+            within_xy = torch.all(
+                (center_xy >= receiver_lower[:2])
+                & (center_xy <= receiver_upper[:2])
+            )
+            height_ok = (
+                receiver_lower[2] - self.height_tolerance
+                <= lower[2]
+                <= receiver_upper[2] + upper_tolerance
+            )
+            xy_relations[(subject, receiver)] = bool(within_xy)
+            relations[(subject, receiver)] = bool(within_xy and height_ok)
+        return SceneMetrics(
+            binary={
+                self.xy_metric_name: xy_relations,
+                self.metric_name: relations,
+            }
+        )
+
+    def reset(self) -> None:
+        """Reload collision geometry after scene resets."""
+        self.bounds.reset()
 
 
 class AlignmentXYChecker:
@@ -866,6 +1013,18 @@ class StationaryChecker:
         """Stationary checking is stateless."""
 
 
+TargetContactEvidence = Mapping[
+    GripperContactPair, tuple[FingerContact, FingerContact]
+]
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ContactFrame(SceneMetrics):
+    """Contact facts and per-target snapshots of the opposing finger pairs."""
+
+    evidence: Mapping[SceneEntityKey, TargetContactEvidence]
+
+
 class ContactChecker:
     """Observe gripper contact and grasp for scoped scene entities."""
 
@@ -898,6 +1057,7 @@ class ContactChecker:
         self.contact_metric = contact_metric
         self.grasp_metric = grasp_metric
         self._bindings: dict[str, ContactBinding] = {}
+        self._prepared_targets: dict[ContactFilterKey, str] = {}
 
     @staticmethod
     def _target_paths(
@@ -938,39 +1098,52 @@ class ContactChecker:
                 targets[(env_idx, component.body_key)] = str(path)
         return targets
 
-    def _binding(self, sensor_name: str) -> ContactBinding:
-        if sensor_name not in self._bindings:
-            self._bindings[sensor_name] = ContactBinding(sensor_name)
-        return self._bindings[sensor_name]
+    def _bind(self, env, pairs, paths) -> dict[str, ContactBinding]:
+        bindings = {}
+        names = dict.fromkeys(
+            name for pair in pairs for name in pair.sensor_names
+        )
+        for name in names:
+            if name not in self._bindings:
+                self._bindings[name] = ContactBinding(name)
+            binding = self._bindings[name]
+            binding.rebind(env, paths)
+            bindings[name] = binding
+        return bindings
+
+    def prepare(
+        self, env, context: ValidatorContext, scope: RoleScope
+    ) -> None:
+        """Reserve validated filter columns until reset; never narrow them."""
+        pairs = gripper_contact_sensors(context)
+        components = tuple(iter_articulation_bodies(env, scope))
+        paths = self._prepared_targets | self._target_paths(
+            env, scope, components
+        )
+        for binding in self._bind(env, pairs, paths).values():
+            binding.validate(env)
+        self._prepared_targets = paths
 
     def _pair_contact_state(
         self,
-        env,
-        pair: GripperContactPair,
-        target: SceneEntityKey,
-        env_idx: int,
-    ) -> tuple[bool, bool]:
-        first = self._binding(pair.sensor_names[0]).finger_force(
-            env,
-            target,
-            env_idx=env_idx,
-        )
-        second = self._binding(pair.sensor_names[1]).finger_force(
-            env,
-            target,
-            env_idx=env_idx,
-        )
+        first: torch.Tensor,
+        second: torch.Tensor,
+        points: tuple[torch.Tensor, torch.Tensor]
+        | Callable[[], tuple[torch.Tensor, torch.Tensor]],
+    ) -> tuple[bool, bool | None]:
+        """Return contact and three-state grasp (None means unknown)."""
         first_norm = torch.linalg.norm(first)
         second_norm = torch.linalg.norm(second)
-        contacted = bool(
-            first_norm.item() > self.force_threshold
-            or second_norm.item() > self.force_threshold
-        )
-        if (
-            first_norm.item() <= self.force_threshold
-            or second_norm.item() <= self.force_threshold
-        ):
+        first_strength, second_strength = first_norm.item(), second_norm.item()
+        threshold = self.force_threshold
+        contacted = first_strength > threshold or second_strength > threshold
+        if first_strength <= threshold or second_strength <= threshold:
             return contacted, False
+
+        if not (
+            math.isfinite(first_strength) and math.isfinite(second_strength)
+        ):
+            return contacted, None
 
         first_dir = first / first_norm
         second_dir = second / second_norm
@@ -980,18 +1153,15 @@ class ContactChecker:
         ):
             return contacted, False
 
-        first_pos = self._binding(
-            pair.sensor_names[0]
-        ).finger_contact_position(env, target, env_idx=env_idx)
-        second_pos = self._binding(
-            pair.sensor_names[1]
-        ).finger_contact_position(env, target, env_idx=env_idx)
+        first_pos, second_pos = points() if callable(points) else points
         finger_axis = second_pos - first_pos
-        if not torch.isfinite(finger_axis).all().item():
-            return contacted, False
         finger_distance = torch.linalg.norm(finger_axis)
-        if finger_distance.item() <= torch.finfo(finger_axis.dtype).eps:
-            return contacted, False
+        distance = finger_distance.item()
+        if (
+            not math.isfinite(distance)
+            or distance <= torch.finfo(finger_axis.dtype).eps
+        ):
+            return contacted, None
         finger_axis = finger_axis / finger_distance
         # Sensors report forces on the fingers; negate for forces on target.
         grasped = (
@@ -1001,6 +1171,52 @@ class ContactChecker:
         )
         return contacted, grasped
 
+    def _live_pair_state(self, env, bindings, pair, target, env_idx):
+        first, second = (bindings[name] for name in pair.sensor_names)
+        return self._pair_contact_state(
+            first.finger_force(env, target, env_idx=env_idx),
+            second.finger_force(env, target, env_idx=env_idx),
+            lambda: (
+                first.finger_contact_position(env, target, env_idx=env_idx),
+                second.finger_contact_position(env, target, env_idx=env_idx),
+            ),
+        )
+
+    def _metrics(self, states, *, include_exit: bool) -> SceneMetrics:
+        unary = {
+            self.contact_metric: {
+                key: any(contact for contact, _ in pairs)
+                for key, pairs in states.items()
+            },
+            self.grasp_metric: {
+                key: any(grasp is True for _, grasp in pairs)
+                for key, pairs in states.items()
+            },
+        }
+        if include_exit:
+            unary["grasp_exited"] = {
+                key: bool(pairs) and all(grasp is False for _, grasp in pairs)
+                for key, pairs in states.items()
+            }
+        return SceneMetrics(unary=unary)
+
+    def metrics_from_evidence(
+        self, evidence: Mapping[SceneEntityKey, TargetContactEvidence]
+    ) -> SceneMetrics:
+        """Classify complete target evidence with these rules, without I/O."""
+        states = {
+            target: [
+                self._pair_contact_state(
+                    first.force_w,
+                    second.force_w,
+                    (first.position_w, second.position_w),
+                )
+                for first, second in pairs.values()
+            ]
+            for target, pairs in evidence.items()
+        }
+        return self._metrics(states, include_exit=True)
+
     def evaluate(
         self,
         env,
@@ -1008,16 +1224,12 @@ class ContactChecker:
         scope: RoleScope,
         env_idx: int = 0,
     ) -> SceneMetrics:
-        """Return contact and grasp facts for all physical targets in scope."""
-        robot = context.robot
-        if robot is None:
-            raise ValueError("Contact checking requires robot metadata.")
+        """Return legacy facts or, after prepare(), a shared ContactFrame."""
         pairs = gripper_contact_sensors(context)
         components = tuple(iter_articulation_bodies(env, scope))
-        targets = self._target_paths(env, scope, components)
-        for pair in pairs:
-            for sensor_name in pair.sensor_names:
-                self._binding(sensor_name).rebind(env, targets)
+        paths = self._prepared_targets or self._target_paths(
+            env, scope, components
+        )
 
         target_keys = tuple(
             dict.fromkeys(
@@ -1035,30 +1247,40 @@ class ContactChecker:
                 ]
             )
         )
-        pair_states = {
-            target: tuple(
-                self._pair_contact_state(
-                    env,
-                    pair,
-                    target,
-                    env_idx,
+        bindings = self._bind(env, pairs, paths)
+        if not self._prepared_targets:
+            states = {
+                target: [
+                    self._live_pair_state(env, bindings, pair, target, env_idx)
+                    for pair in pairs
+                ]
+                for target in target_keys
+            }
+            return self._metrics(states, include_exit=False)
+
+        for target in target_keys:
+            if (env_idx, target) not in paths:
+                raise ValueError(
+                    f"Target {target!r} not prepared for env {env_idx}."
+                )
+        samples = {
+            name: binding.snapshot(env, target_keys, env_idx)
+            for name, binding in bindings.items()
+        }
+        evidence = {
+            target: {
+                pair: (
+                    samples[pair.sensor_names[0]][target],
+                    samples[pair.sensor_names[1]][target],
                 )
                 for pair in pairs
-            )
+            }
             for target in target_keys
         }
-        return SceneMetrics(
-            unary={
-                self.contact_metric: {
-                    target: any(contacted for contacted, _ in states)
-                    for target, states in pair_states.items()
-                },
-                self.grasp_metric: {
-                    target: any(grasped for _, grasped in states)
-                    for target, states in pair_states.items()
-                },
-            }
+        return ContactFrame(
+            unary=self.metrics_from_evidence(evidence).unary, evidence=evidence
         )
 
     def reset(self) -> None:
-        """Contact filters remain valid for the stable scene scope."""
+        """Release the reserved domain without discarding unchanged filters."""
+        self._prepared_targets.clear()

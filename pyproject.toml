@@ -54,6 +54,7 @@ exclude = [
     ".mypy_cache",
     ".venv",
     "__pycache__",
+    "3rdparty/robot_jenkins",
     "build",
     "dist",
     "patches",

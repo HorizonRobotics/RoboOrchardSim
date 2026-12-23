@@ -23,12 +23,14 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
+from robo_orchard_sim.orchard_env.camera_mode import CameraMode
 from robo_orchard_sim.pipeline.data_synthesis.batch_synthesis import (
     BatchPlan,
     find_group,
 )
 from robo_orchard_sim.pipeline.evaluator.base import (
     EvaluationResult,
+    InstructionMode,
     MultiEvaluationResult,
     TaskEvaluationResult,
 )
@@ -42,6 +44,8 @@ from robo_orchard_sim.pipeline.evaluator.multi_evaluator import (
     MultiEvaluatorCfg,
 )
 
+_UNSET_ROUNDS = object()
+
 
 def build_evaluator_cfgs_for_group(
     *,
@@ -50,6 +54,11 @@ def build_evaluator_cfgs_for_group(
     asset_root: str,
     output_root_dir: str,
     max_steps: int,
+    num_rounds: int | object = _UNSET_ROUNDS,
+    subtask_max_steps: list[int | None] | None = None,
+    instruction_mode: InstructionMode | None = None,
+    camera_mode: CameraMode = "native",
+    negative_validation: bool = False,
     enable_recording: bool = False,
     swap: SwapConfig | None = None,
     snapshot_path: Path | None = None,
@@ -74,6 +83,9 @@ def build_evaluator_cfgs_for_group(
             "config_index": config_index,
             "config_path": str(path),
         }
+        round_options: dict[str, Any] = (
+            {} if num_rounds is _UNSET_ROUNDS else {"num_rounds": num_rounds}
+        )
         entries.append(
             EvaluationRunEntry(
                 evaluator_cfg=EvaluatorCfg(
@@ -86,6 +98,11 @@ def build_evaluator_cfgs_for_group(
                         group.seed + config_index * plan.episodes_per_config
                     ),
                     episode_num=plan.episodes_per_config,
+                    **round_options,
+                    subtask_max_steps=subtask_max_steps,
+                    instruction_mode=instruction_mode,
+                    camera_mode=camera_mode,
+                    negative_validation=negative_validation,
                     swap=swap or SwapConfig(),
                     max_steps=max_steps,
                     snapshot_path=snapshot_path,
@@ -116,6 +133,7 @@ def copy_task_configs_to_output_dirs(
             config_path,
             output_config_dir / Path(config_path).name,
         )
+        entry.evaluator_cfg.save_evaluation_settings(output_config_dir)
 
 
 def _write_jsonl(output_path: Path, records: list[dict[str, Any]]) -> None:
@@ -232,6 +250,11 @@ def run_group_evaluation(
     output_root_dir: str,
     policy_or_cfg: Any,
     max_steps: int,
+    num_rounds: int | object = _UNSET_ROUNDS,
+    subtask_max_steps: list[int | None] | None = None,
+    instruction_mode: InstructionMode | None = None,
+    camera_mode: CameraMode = "native",
+    negative_validation: bool = False,
     enable_recording: bool = False,
     swap: SwapConfig | None = None,
     snapshot_path: Path | None = None,
@@ -250,6 +273,11 @@ def run_group_evaluation(
         asset_root=asset_root,
         output_root_dir=output_root_dir,
         max_steps=max_steps,
+        num_rounds=num_rounds,
+        subtask_max_steps=subtask_max_steps,
+        instruction_mode=instruction_mode,
+        camera_mode=camera_mode,
+        negative_validation=negative_validation,
         enable_recording=enable_recording,
         swap=swap,
         snapshot_path=snapshot_path,

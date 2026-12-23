@@ -19,6 +19,7 @@ import math
 import sys
 import types
 import warnings
+from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
@@ -36,6 +37,7 @@ from robo_orchard_sim.contracts.joint_command import UnifiedJointCommand
 from robo_orchard_sim.contracts.policy_binding import (
     CanonicalPolicyInput,
     PolicyBindingSchema,
+    PolicyRequirement,
 )
 from robo_orchard_sim.orchard_env.orchard_env import OrchardEnv
 from robo_orchard_sim.orchard_env.task_spec import RoleSpec
@@ -52,8 +54,17 @@ from robo_orchard_sim.task_components.instructions.base import (
 )
 from robo_orchard_sim.task_components.role_registry import TargetRef
 from robo_orchard_sim.task_components.validators.base import (
+    Validator,
     ValidatorOutput,
 )
+from robo_orchard_sim.task_components.validators.checkers import (
+    SceneCheckerSuite,
+)
+from robo_orchard_sim.task_components.validators.metrics import (
+    MetricStore,
+    SceneMetrics,
+)
+from robo_orchard_sim.task_components.validators.role_scope import RoleScope
 
 
 @dataclass
@@ -210,10 +221,15 @@ class _StubStepEnv:
             }
         )
         self.current_step = 0
+        self.step_dt = 0.04
         self.num_envs = num_envs
         self.reset_calls: list[dict[str, Any]] = []
         self.step_calls: list[dict[str, Any]] = []
         self.record_manager = None
+
+    @property
+    def step_count(self) -> int:
+        return self.current_step
 
     def _positions_per_env(
         self,
@@ -264,7 +280,9 @@ class _StubStepEnv:
             info={"seed": kwargs.get("seed")},
         )
 
-    def step(self, action: dict[str, Any] | None = None) -> EnvStepReturn:
+    def step(
+        self, action: dict[str, Any] | None = None, *, record: bool = True
+    ) -> EnvStepReturn:
         if action is None:
             return EnvStepReturn(
                 observations={"step": self.current_step},
@@ -294,6 +312,8 @@ class _StubStepEnv:
             ),
         )
         observations = step_state.observations or {"step": self.current_step}
+        if record and self.record_manager is not None:
+            self.record_manager.record_step(observations)
         return EnvStepReturn(
             observations=observations,
             rewards=None,
@@ -371,7 +391,9 @@ class _StubSettlingEnv(_StubStepEnv):
             uuid="uuid-basket",
         )
 
-    def step(self, action: dict[str, Any] | None = None) -> EnvStepReturn:
+    def step(
+        self, action: dict[str, Any] | None = None, *, record: bool = True
+    ) -> EnvStepReturn:
         if action is None:
             state = self._settle_states[
                 min(self._settle_index, len(self._settle_states) - 1)
@@ -387,7 +409,7 @@ class _StubSettlingEnv(_StubStepEnv):
                 info={"settle_step": self._settle_index},
             )
 
-        return super().step(action)
+        return super().step(action, record=record)
 
 
 class _StubValidator:
@@ -530,6 +552,193 @@ class _StubTask:
         }
 
 
+class _QueueInstruction:
+    def render(self, *, actors, template_seed, actor_description_seed):
+        return actors["text"]
+
+
+class _QueueChecker:
+    def evaluate(self, env, context, scope, env_idx=0):
+        return SceneMetrics(
+            global_values={f"observed_step_{env.current_step}": True}
+        )
+
+    def reset(self):
+        pass
+
+
+class _QueueTask(_StubTask):
+    def __init__(self, *, fixed_horizon=False, support_queue=True):
+        super().__init__(success_steps=[1, 4])
+        self.instruction = _QueueInstruction()
+        self.pick_object = SimpleNamespace(scene_name="actor_b")
+        self.place_object = SimpleNamespace(scene_name="actor_a")
+        self.fixed_horizon = fixed_horizon
+        self.support_queue = support_queue
+
+    def build_subtask_queue(self, seed, num_rounds):
+        if not self.support_queue:
+            raise NotImplementedError("_QueueTask has no subtask queue")
+        bindings = [
+            {"pick": TargetRef("actor_a"), "place": TargetRef("actor_b")},
+            {"pick": TargetRef("actor_b"), "place": TargetRef("actor_a")},
+        ]
+        return [dict(bindings[index % 2]) for index in range(num_rounds)]
+
+    def build_instruction_context(
+        self, env, *, actor_description_seed, context=None
+    ):
+        bindings = context.role_registry.bindings(0)
+        pick = bindings["pick"].scene_name
+        place = bindings["place"].scene_name
+        return {"text": f"{pick} to {place} at step {env.current_step}"}
+
+    def build_validator(self, context=None):
+        self.validator_contexts.append(context)
+        pick = context.role_registry.resolve_one("pick").scene_name
+        success_step = self.success_steps[0 if pick == "actor_a" else 1]
+
+        def placed(env):
+            return env.current_step >= success_step
+
+        store = MetricStore(RoleScope.from_entities(("actor_a", "actor_b")))
+        validator = Validator(
+            criteria=[placed],
+            criteria_name=["placed"],
+            context=context,
+            checker_suite=SceneCheckerSuite((_QueueChecker(),)),
+            metric_store=store,
+        )
+        validator.fixed_horizon = self.fixed_horizon
+        return validator
+
+
+class _ProgressQueueTask(_QueueTask):
+    evaluation_criteria_names = ("reached", "placed", "complete")
+
+    def __init__(self, *, outcomes):
+        super().__init__()
+        self.outcomes = outcomes
+
+    def build_validator(self, context=None):
+        success, progress = self.outcomes[len(self.validator_contexts)]
+        self.validator_contexts.append(context)
+        store = MetricStore(RoleScope.from_entities(("actor_a", "actor_b")))
+        return Validator(
+            criteria=[
+                lambda env: progress >= 0.5,
+                lambda env: progress >= 1.0,
+                lambda env: success,
+            ],
+            criteria_name=list(self.evaluation_criteria_names),
+            success_criteria=[2],
+            progress_criteria=[0, 1],
+            context=context,
+            checker_suite=SceneCheckerSuite((_QueueChecker(),)),
+            metric_store=store,
+        )
+
+
+class _TimelineQueueTask(_QueueTask):
+    def build_validator(self, context=None):
+        self.validator_contexts.append(context)
+        success_step = 3 * len(self.validator_contexts) - 2
+        return Validator(
+            criteria=[lambda env: env.current_step == success_step],
+            criteria_name=["placed"],
+        )
+
+
+class _TransientPlacementQueueTask(_QueueTask):
+    def build_validator(self, context=None):
+        pick = context.role_registry.resolve_one("pick").scene_name
+        target_height = 1 if pick == "actor_a" else 4
+        store = MetricStore(RoleScope.from_entities(("actor_a", "actor_b")))
+        return Validator(
+            criteria=[
+                lambda env: bool(
+                    env.scene["actor_a"].data.root_pos_w[0, 2] == target_height
+                )
+            ],
+            criteria_name=["placed"],
+            context=context,
+            metric_store=store,
+            checker_suite=SceneCheckerSuite((_QueueChecker(),)),
+        )
+
+
+class _RelativeHeightQueueTask(_QueueTask):
+    def build_validator(self, context=None):
+        pick = context.role_registry.resolve_one("pick").scene_name
+        required_delta = 0.5 if pick == "actor_a" else 1.5
+
+        def lifted(env):
+            initial_height = context.init_state_of("actor_a")[2]
+            height = env.scene["actor_a"].data.root_pos_w[0, 2]
+            return bool(height - initial_height >= required_delta)
+
+        return Validator(criteria=[lifted], criteria_name=["lifted"])
+
+
+class _MovingQueueEnv(_StubStepEnv):
+    def step(self, action=None):
+        step_return = super().step(action)
+        if action is not None:
+            self.scene["actor_a"].data.root_state_w[:, 2] = self.current_step
+        return step_return
+
+
+class _QueueSingleStepPolicy(_StubPolicy):
+    def act(self, observations):
+        return {"instruction": observations.instruction, "offset": 0}
+
+
+class _QueueChunkPolicy(_StubPolicy):
+    def __init__(self):
+        super().__init__()
+        self.pending = []
+
+    def reset(self):
+        self.pending = []
+
+    def act(self, observations):
+        if not self.pending:
+            self.pending = [
+                {"instruction": observations.instruction, "offset": offset}
+                for offset in range(3)
+            ]
+        return self.pending.pop(0)
+
+    def has_pending_actions(self):
+        return bool(self.pending)
+
+
+class _StatefulQueueChunkPolicy(_QueueChunkPolicy):
+    def __init__(self):
+        super().__init__()
+        self.session = 0
+
+    def reset(self):
+        super().reset()
+        self.session += 1
+
+    def act(self, observations):
+        return {**super().act(observations), "session": self.session}
+
+
+class _ClearableQueueChunkPolicy(_StatefulQueueChunkPolicy):
+    def clear_pending_actions(self):
+        self.pending = []
+
+
+class _InstructionCapturingQueueChunkPolicy(_ClearableQueueChunkPolicy):
+    def act(self, observations):
+        return {
+            **super().act(observations),
+            "received_instruction": observations.instruction,
+        }
+
+
 @dataclass
 class _StubManipulatorProfile:
     ee_body_name: str
@@ -638,23 +847,555 @@ class _StubTaskRegistry:
 class _StubRecordManager:
     def __init__(self, file_path: str | None = None) -> None:
         self.file_path = file_path
-        self.episode_user_data_calls: list[dict[str, Any]] = []
-        self.record_pre_reset_calls = 0
+        self._pending_episode_data: dict[str, Any] | None = None
+        self.recorded_episodes: list[dict[str, Any]] = []
         self.start_record_calls = 0
+        self._recording_active = False
+        self.step_user_data: dict[str, Any] = {}
+        self.recorded_steps: list[dict[str, Any]] = []
+
+    def update_step_user_data(self, data: dict[str, Any]) -> None:
+        self.step_user_data.update(deepcopy(data))
+
+    def record_step(
+        self,
+        observations: dict[str, Any],
+        *,
+        step_count: int | None = None,
+        final: bool = False,
+    ) -> bool:
+        del step_count, final
+        self.recorded_steps.append(
+            {
+                "observations": deepcopy(observations),
+                "step": deepcopy(self.step_user_data),
+            }
+        )
+        self.step_user_data.clear()
+        return True
 
     def set_episode_user_data(self, data: dict[str, Any]) -> None:
-        self.episode_user_data_calls.append(data)
+        self._pending_episode_data = deepcopy(data)
 
     def record_pre_reset(self) -> None:
-        self.record_pre_reset_calls += 1
+        if self._pending_episode_data is not None:
+            self.recorded_episodes.append(self._pending_episode_data)
+            self._pending_episode_data = None
+        self._recording_active = False
 
     def start_record(self, *, prefix: str = "") -> bool:
         del prefix
         self.start_record_calls += 1
-        return self.start_record_calls == 1
+        if self._recording_active:
+            return False
+        self._recording_active = True
+        return True
+
+
+def test_evaluate_rgb_only_with_depth_policy_raises_configuration_error(
+    tmp_path,
+):
+    class DepthPolicy(_StubPolicy):
+        def policy_requirement(self):
+            return PolicyRequirement(required_camera_modalities=("depth",))
+
+    evaluator = EvaluatorCfg(
+        task_name="place_a2b", asset_root=str(tmp_path), camera_mode="rgb_only"
+    )()
+    with pytest.raises(ValueError, match="camera_mode=rgb_only.*depth"):
+        evaluator.evaluate(DepthPolicy())
 
 
 class TestEvaluator:
+    def build_composite_runtime(self, monkeypatch, tmp_path, *, outcomes):
+        import yaml
+
+        from robo_orchard_sim.orchard_env.task_templates import (
+            composite_params,
+            composite_task,
+        )
+
+        env = _StubStepEnv(episodes=[[_StepState() for _ in range(10)]])
+        nodes = []
+        steps = []
+        for index, outcome in enumerate(outcomes):
+            bindings = {
+                "pick": TargetRef("actor_a"),
+                "place": TargetRef("actor_b"),
+            }
+            instruction = f"compiled instruction {index}"
+            nodes.append(
+                {
+                    "id": str(index),
+                    "task_type": "place_a2b",
+                    "instruction": instruction,
+                    "role_bindings": bindings,
+                }
+            )
+            steps.append(
+                composite_task.CompositeStep(
+                    id=str(index),
+                    task_type="place_a2b",
+                    instruction=instruction,
+                    task=_ProgressQueueTask(outcomes=[outcome]),
+                    role_bindings=bindings,
+                )
+            )
+        params = composite_params.CompositeTaskParams(
+            full_instruction="complete original instruction",
+            subtask_queue=nodes,
+        )
+        orchard = _StubOrchardEnv(env=env, success_steps=[])
+        orchard.task = composite_task.CompositeTask(
+            params=params, steps=tuple(steps)
+        )
+        self.patch_runtime(monkeypatch, tasks=[orchard])
+        path = tmp_path / "composite.yaml"
+        path.write_text(
+            yaml.safe_dump(
+                {"task": {"params": params.model_dump(mode="json")}}
+            )
+        )
+        return env, path
+
+    @pytest.mark.parametrize(
+        "mode,expected_sessions", [("full", [1, 1]), ("subtask", [1, 2])]
+    )
+    def test_composite_evaluator_timeout_clears_chunk_and_preserves_mode(
+        self, monkeypatch, tmp_path, mode, expected_sessions
+    ):
+        env, path = self.build_composite_runtime(
+            monkeypatch,
+            tmp_path,
+            outcomes=[(False, 0.5), (True, 1.0)],
+        )
+        result = EvaluatorCfg(
+            task_name="composite",
+            task_config_path=str(path),
+            asset_root="/assets",
+            max_steps=8,
+            subtask_max_steps=[1, 2],
+            instruction_mode=mode,
+        )().evaluate(_ClearableQueueChunkPolicy())
+        expected_texts = (
+            ["complete original instruction"] * 2
+            if mode == "full"
+            else [
+                "compiled instruction 0",
+                "compiled instruction 1",
+            ]
+        )
+        assert [
+            (action["instruction"], action["offset"], action["session"])
+            for action in env.step_calls
+        ] == list(zip(expected_texts, [0, 0], expected_sessions, strict=True))
+        episode = result.episode_results[0]
+        assert (
+            episode.progress,
+            episode.metrics["task_progress_ordered"],
+            len(env.reset_calls),
+        ) == (0.75, 0.25, 1)
+
+    @pytest.mark.parametrize(
+        ("mode", "max_steps", "expected"),
+        [
+            ("full", 2, "complete original instruction"),
+            (
+                "subtask",
+                2,
+                "subtask_1: compiled instruction 0\n"
+                "subtask_2: compiled instruction 1",
+            ),
+            ("subtask", 1, "subtask_1: compiled instruction 0"),
+        ],
+    )
+    def test_composite_replay_instruction_records_only_executed_subtasks(
+        self, monkeypatch, tmp_path, mode, max_steps, expected
+    ):
+        monkeypatch.setitem(
+            sys.modules,
+            "robo_orchard_sim.ext.envs.managers.record",
+            types.SimpleNamespace(
+                ManualRecordControllerCfg=types.SimpleNamespace
+            ),
+        )
+        env, path = self.build_composite_runtime(
+            monkeypatch, tmp_path, outcomes=[(True, 1.0)] * 2
+        )
+        env.record_manager = _StubRecordManager()
+        result = EvaluatorCfg(
+            task_name="composite",
+            task_config_path=str(path),
+            asset_root="/assets",
+            record_dir=str(tmp_path / "records"),
+            enable_recording=True,
+            max_steps=max_steps,
+            instruction_mode=mode,
+        )().evaluate(_QueueSingleStepPolicy())
+        assert result.episode_results[0].instruction == expected
+        assert (
+            env.record_manager.recorded_episodes[0]["meta_dict"]["instruction"]
+            == expected
+        )
+
+    def test_composite_evaluator_four_steps_preserves_existing_aggregation(
+        self, monkeypatch, tmp_path
+    ):
+        env, path = self.build_composite_runtime(
+            monkeypatch,
+            tmp_path,
+            outcomes=[(True, 1.0), (False, 0.5), (True, 1.0), (False, 0.0)],
+        )
+        result = EvaluatorCfg(
+            task_name="composite",
+            task_config_path=str(path),
+            asset_root="/assets",
+            max_steps=8,
+            subtask_max_steps=[1] * 4,
+        )().evaluate(_QueueSingleStepPolicy())
+        episode = result.episode_results[0]
+        assert (
+            episode.progress,
+            episode.metrics["task_progress_ordered"],
+            len(env.reset_calls),
+        ) == (0.625, 0.375, 1)
+
+    @pytest.mark.parametrize(
+        "budgets",
+        [None, [1, 2]],
+        ids=["success-in-chunk", "success-at-local-limit"],
+    )
+    def test_composite_evaluator_full_success_preserves_cached_actions(
+        self, monkeypatch, tmp_path, budgets
+    ):
+        env, path = self.build_composite_runtime(
+            monkeypatch,
+            tmp_path,
+            outcomes=[(True, 1.0), (True, 1.0)],
+        )
+        result = EvaluatorCfg(
+            task_name="composite",
+            task_config_path=str(path),
+            asset_root="/assets",
+            max_steps=8,
+            instruction_mode="full",
+            subtask_max_steps=budgets,
+        )().evaluate(_InstructionCapturingQueueChunkPolicy())
+        assert (
+            result.episode_results[0].success,
+            env.step_calls,
+        ) == (
+            True,
+            [
+                {
+                    "instruction": "complete original instruction",
+                    "offset": index,
+                    "session": 1,
+                    "received_instruction": "complete original instruction",
+                }
+                for index in range(2)
+            ],
+        )
+
+    def test_composite_evaluator_full_success_freezes_aligned_stage_records(
+        self, monkeypatch, tmp_path
+    ):
+        _, path = self.build_composite_runtime(
+            monkeypatch,
+            tmp_path,
+            outcomes=[(True, 1.0)] * 3,
+        )
+        episode = (
+            EvaluatorCfg(
+                task_name="composite",
+                task_config_path=str(path),
+                asset_root="/assets",
+                max_steps=10,
+                instruction_mode="full",
+            )()
+            .evaluate(_StatefulQueueChunkPolicy())
+            .episode_results[0]
+        )
+        assert [
+            (
+                record["start_step"],
+                record["end_step"],
+                record["checker_summary"]["global"],
+            )
+            for record in episode.metrics["subtasks"]
+        ] == [
+            (step, step, {f"observed_step_{step}": True})
+            for step in range(1, 4)
+        ]
+
+    def test_composite_evaluator_full_unsafe_chunk_policy_fails_before_reset(
+        self, monkeypatch, tmp_path
+    ):
+        env, path = self.build_composite_runtime(
+            monkeypatch,
+            tmp_path,
+            outcomes=[(False, 0.0), (True, 1.0)],
+        )
+        with EvaluatorCfg(
+            task_name="composite",
+            task_config_path=str(path),
+            asset_root="/assets",
+            subtask_max_steps=[1, 1],
+            instruction_mode="full",
+        )() as evaluator:
+            with pytest.raises(ValueError, match="clear_pending_actions"):
+                evaluator.evaluate(_StatefulQueueChunkPolicy())
+        assert env.reset_calls == []
+
+    def test_composite_evaluator_global_timeout_keeps_future_scores_empty(
+        self, monkeypatch, tmp_path
+    ):
+        _, path = self.build_composite_runtime(
+            monkeypatch,
+            tmp_path,
+            outcomes=[(False, 0.5), (True, 1.0)],
+        )
+        result = EvaluatorCfg(
+            task_name="composite",
+            task_config_path=str(path),
+            asset_root="/assets",
+            max_steps=1,
+        )().evaluate(_QueueSingleStepPolicy())
+        future = result.episode_results[0].metrics["subtasks"][1]
+        assert (
+            future["start_step"],
+            future["instruction"],
+            future["success"],
+            future["progress"],
+            future["metrics"]["criteria_reached"],
+            future["stage_scores"],
+        ) == (None, None, False, 0.0, {}, {})
+
+    @pytest.mark.parametrize(
+        ("first_success", "first_budget", "first_end"),
+        [(1, None, 3), (1, 1, 1), (1, 2, 2), (100, 1, 1), (100, 2, 2)],
+        ids=[
+            "drain",
+            "success-cut-1",
+            "success-cut-2",
+            "timeout-1",
+            "timeout-2",
+        ],
+    )
+    def test_step_data_recording_round_switch_keeps_action_frame_alignment(
+        self, monkeypatch, first_success, first_budget, first_end
+    ):
+        env, task = self.build_queue_runtime(monkeypatch)
+        task.success_steps = [first_success, 4]
+        record_module = types.ModuleType(
+            "robo_orchard_sim.ext.envs.managers.record"
+        )
+        record_module.ManualRecordControllerCfg = SimpleNamespace
+        monkeypatch.setitem(sys.modules, record_module.__name__, record_module)
+
+        EvaluatorCfg(
+            task_name="place_a2b",
+            asset_root="/assets",
+            num_rounds=2,
+            max_steps=6,
+            subtask_max_steps=[first_budget, None],
+            enable_recording=True,
+        )().evaluate(_QueueChunkPolicy())
+
+        expected = [
+            *["actor_a to actor_b at step 0"] * first_end,
+            *[f"actor_b to actor_a at step {first_end}"] * (4 - first_end),
+        ]
+        assert env.record_manager.recorded_steps == [
+            {
+                "observations": {"step": step},
+                "step": {
+                    "data": {
+                        "instruction": instruction,
+                        "task_progress": (
+                            0.5 * (first_success <= min(step, first_end))
+                            + 0.5 * (step == 4)
+                        ),
+                    }
+                },
+            }
+            for step, instruction in enumerate(expected, start=1)
+        ]
+        assert [action["instruction"] for action in env.step_calls] == expected
+
+    @pytest.mark.parametrize("has_instruction", [True, False])
+    def test_step_data_recording_single_round_writes_text_or_empty_string(
+        self, monkeypatch, has_instruction
+    ):
+        env, task = self.build_queue_runtime(monkeypatch)
+        task.success_steps = [2, 4]
+        if not has_instruction:
+            task.instruction = None
+        record_module = types.ModuleType(
+            "robo_orchard_sim.ext.envs.managers.record"
+        )
+        record_module.ManualRecordControllerCfg = SimpleNamespace
+        monkeypatch.setitem(sys.modules, record_module.__name__, record_module)
+
+        EvaluatorCfg(
+            task_name="place_a2b",
+            asset_root="/assets",
+            max_steps=6,
+            enable_recording=True,
+        )().evaluate(_QueueSingleStepPolicy())
+
+        expected = "actor_b to actor_a at step 0" if has_instruction else ""
+        assert env.record_manager.recorded_steps == [
+            {
+                "observations": {"step": step},
+                "step": {
+                    "data": {
+                        "instruction": expected,
+                        "task_progress": float(step == 4),
+                    }
+                },
+            }
+            for step in range(1, 5)
+        ]
+
+    @pytest.mark.parametrize(
+        ("enable_recording", "num_record"), [(False, None), (True, 0)]
+    )
+    def test_step_data_recording_disabled_or_quota_exhausted_omits_step_data(
+        self, monkeypatch, enable_recording, num_record
+    ):
+        env, _ = self.build_queue_runtime(monkeypatch)
+        env.record_manager = _StubRecordManager()
+
+        EvaluatorCfg(
+            task_name="place_a2b",
+            asset_root="/assets",
+            max_steps=1,
+            enable_recording=enable_recording,
+            num_record=num_record,
+        )().evaluate(_QueueSingleStepPolicy())
+
+        assert env.record_manager.recorded_steps == [
+            {"observations": {"step": 1}, "step": {}}
+        ]
+
+    @pytest.mark.parametrize("max_steps", [3, 4], ids=["timeout", "success"])
+    def test_step_data_recording_single_task_matches_post_action_progress(
+        self, monkeypatch, max_steps
+    ):
+        env = _StubStepEnv(episodes=[[_StepState() for _ in range(4)]])
+        orchard = _StubOrchardEnv(env=env, success_steps=[4])
+        self.patch_runtime(monkeypatch, tasks=[orchard])
+        record_module = types.ModuleType(
+            "robo_orchard_sim.ext.envs.managers.record"
+        )
+        record_module.ManualRecordControllerCfg = SimpleNamespace
+        monkeypatch.setitem(sys.modules, record_module.__name__, record_module)
+
+        EvaluatorCfg(
+            task_name="place_a2b",
+            asset_root="/assets",
+            max_steps=max_steps,
+            enable_recording=True,
+        )().evaluate(_StubPolicy())
+
+        metadata = env.record_manager.recorded_episodes[0]["meta_dict"]
+        recorded_progress = [
+            frame["step"]["data"]["task_progress"]
+            for frame in env.record_manager.recorded_steps
+        ]
+        assert (recorded_progress, metadata["task_progress"]) == (
+            [step / 4 for step in range(1, max_steps + 1)],
+            recorded_progress[-1],
+        )
+
+    def test_evaluate_terminal_recording_drop_preserves_score(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        env = _StubStepEnv(episodes=[[_StepState()]])
+        orchard = _StubOrchardEnv(env=env, success_steps=[1])
+        self.patch_runtime(monkeypatch, tasks=[orchard])
+        record_module = types.ModuleType(
+            "robo_orchard_sim.ext.envs.managers.record"
+        )
+        record_module.ManualRecordControllerCfg = SimpleNamespace
+        monkeypatch.setitem(sys.modules, record_module.__name__, record_module)
+
+        def drop_frame(manager, observations, *, step_count, final):
+            del manager, observations, step_count
+            return not final
+
+        monkeypatch.setattr(_StubRecordManager, "record_step", drop_frame)
+        result = EvaluatorCfg(
+            task_name="place_a2b",
+            asset_root="/assets",
+            max_steps=1,
+            enable_recording=True,
+        )().evaluate(_StubPolicy())
+
+        episode = result.episode_results[0]
+        metadata = env.record_manager.recorded_episodes[0]["meta_dict"]
+        assert (
+            episode.success,
+            episode.steps,
+            episode.progress,
+            episode.stop_reason,
+            episode.metrics.get("recording_error"),
+            metadata["task_progress"],
+        ) == (True, 1, 1.0, "success", "terminal_frame_dropped", 1.0)
+
+    @pytest.mark.parametrize("mode", ["full", "subtask"])
+    @pytest.mark.parametrize(
+        ("outcomes", "budgets", "expected"),
+        [
+            (
+                [(True, 1.0), (False, 0.5), (True, 1.0)],
+                [1, 2, 1],
+                [1.0 / 3.0, 0.5, 0.5, 2.5 / 3.0],
+            ),
+            (
+                [(False, 0.5), (True, 1.0), (False, 0.0)],
+                [2, 1, 1],
+                [0.5 / 3.0, 0.5 / 3.0, 0.5, 0.5],
+            ),
+            (
+                [(True, 0.5), (False, 0.5)],
+                [1, 2],
+                [0.5, 0.75, 0.75],
+            ),
+        ],
+        ids=["partial-timeout", "failed-prefix", "success-normalized"],
+    )
+    def test_step_data_recording_composite_rounds_records_overall_progress(
+        self, monkeypatch, tmp_path, mode, outcomes, budgets, expected
+    ):
+        env, path = self.build_composite_runtime(
+            monkeypatch, tmp_path, outcomes=outcomes
+        )
+        record_module = types.ModuleType(
+            "robo_orchard_sim.ext.envs.managers.record"
+        )
+        record_module.ManualRecordControllerCfg = SimpleNamespace
+        monkeypatch.setitem(sys.modules, record_module.__name__, record_module)
+
+        EvaluatorCfg(
+            task_name="composite",
+            task_config_path=str(path),
+            asset_root="/assets",
+            max_steps=8,
+            subtask_max_steps=budgets,
+            instruction_mode=mode,
+            enable_recording=True,
+        )().evaluate(_QueueSingleStepPolicy())
+
+        metadata = env.record_manager.recorded_episodes[0]["meta_dict"]
+        recorded_progress = [
+            frame["step"]["data"]["task_progress"]
+            for frame in env.record_manager.recorded_steps
+        ]
+        assert recorded_progress == pytest.approx(expected)
+        assert recorded_progress[-1] == metadata["task_progress"]
+
     def patch_runtime(
         self,
         monkeypatch: pytest.MonkeyPatch,
@@ -737,6 +1478,731 @@ class TestEvaluator:
             max_steps=max_steps,
         )()
         return evaluator, envs[0], registry
+
+    def build_queue_runtime(
+        self, monkeypatch, *, task_type=_QueueTask, **task_options
+    ):
+        env = _StubStepEnv(episodes=[[_StepState() for _ in range(6)]])
+        orchard = _StubOrchardEnv(env=env, success_steps=[])
+        orchard.task = task_type(**task_options)
+        self.patch_runtime(monkeypatch, tasks=[orchard])
+        return env, orchard.task
+
+    def evaluate_queue_with_metadata(
+        self, monkeypatch, *, num_rounds=2, max_steps=6
+    ):
+        env, _ = self.build_queue_runtime(monkeypatch)
+        env.record_manager = _StubRecordManager()
+        result = EvaluatorCfg(
+            task_name="place_a2b",
+            asset_root="/assets",
+            num_rounds=num_rounds,
+            max_steps=max_steps,
+        )().evaluate(_QueueChunkPolicy())
+        return (
+            result.episode_results[0],
+            env.record_manager.recorded_episodes[0]["meta_dict"],
+        )
+
+    @pytest.mark.parametrize("max_steps", [1, 3, 4])
+    def test_subtask_queue_metadata_rounds_keep_only_execution_fields(
+        self, monkeypatch, max_steps
+    ):
+        episode, meta_dict = self.evaluate_queue_with_metadata(
+            monkeypatch, max_steps=max_steps
+        )
+        second_started = max_steps == 4
+
+        assert meta_dict["subtasks"] == [
+            {
+                "index": 1,
+                "instruction": "actor_a to actor_b at step 0",
+                "start_step": 1,
+                "end_step": min(max_steps, 3),
+                "success": True,
+                "progress": 1.0,
+            },
+            {
+                "index": 2,
+                "instruction": (
+                    "actor_b to actor_a at step 3" if second_started else None
+                ),
+                "start_step": 4 if second_started else None,
+                "end_step": 4 if second_started else None,
+                "success": second_started,
+                "progress": 1.0 if second_started else 0.0,
+            },
+        ]
+        assert all(
+            {"targets", "metrics", "stage_scores", "checker_summary"}
+            <= record.keys()
+            for record in episode.metrics["subtasks"]
+        )
+
+    def test_subtask_queue_three_round_budget_keeps_unstarted_rounds(
+        self, monkeypatch
+    ):
+        self.build_queue_runtime(monkeypatch)
+        result = EvaluatorCfg(
+            task_name="place_a2b",
+            asset_root="/assets",
+            num_rounds=3,
+            max_steps=1,
+        )().evaluate(_QueueChunkPolicy())
+        episode = result.episode_results[0]
+
+        assert (episode.success, episode.progress, episode.steps) == (
+            False,
+            pytest.approx(1 / 3),
+            1,
+        )
+        assert [
+            (
+                record["instruction"],
+                record["start_step"],
+                record["end_step"],
+                record["success"],
+                record["progress"],
+                record["stage_scores"],
+                record["metrics"]["criteria_reached"],
+            )
+            for record in episode.metrics["subtasks"][1:]
+        ] == [
+            (None, None, None, False, 0.0, {"placed": 0.0}, {"placed": False})
+        ] * 2
+        assert (episode.stage_scores, episode.metrics["criteria_reached"]) == (
+            {
+                "subtask_1/placed": pytest.approx(1 / 3),
+                "subtask_2/placed": 0.0,
+                "subtask_3/placed": 0.0,
+            },
+            {
+                "subtask_1/placed": True,
+                "subtask_2/placed": False,
+                "subtask_3/placed": False,
+            },
+        )
+
+    @pytest.mark.parametrize("budgets", [None, [None, None], [None, 1]])
+    def test_subtask_queue_chunk_completion_switches_after_last_old_action(
+        self, monkeypatch, budgets
+    ):
+        env, _ = self.build_queue_runtime(monkeypatch)
+        policy = _QueueChunkPolicy()
+        result = EvaluatorCfg(
+            task_name="place_a2b",
+            asset_root="/assets",
+            episode_num=1,
+            num_rounds=2,
+            max_steps=6,
+            subtask_max_steps=budgets,
+        )().evaluate(policy)
+        episode = result.episode_results[0]
+
+        assert (episode.success, episode.steps, episode.stop_reason) == (
+            True,
+            4,
+            "success",
+        )
+        assert env.step_calls == [
+            {"instruction": "actor_a to actor_b at step 0", "offset": 0},
+            {"instruction": "actor_a to actor_b at step 0", "offset": 1},
+            {"instruction": "actor_a to actor_b at step 0", "offset": 2},
+            {"instruction": "actor_b to actor_a at step 3", "offset": 0},
+        ]
+
+    def test_subtask_queue_first_targets_are_bound_before_only_reset(
+        self, monkeypatch
+    ):
+        env, _ = self.build_queue_runtime(monkeypatch)
+        EvaluatorCfg(
+            task_name="place_a2b", asset_root="/assets", num_rounds=2
+        )().evaluate(_QueueSingleStepPolicy())
+
+        assert env.reset_calls == [
+            {
+                "seed": 0,
+                "role_bindings": {
+                    "pick": TargetRef("actor_a"),
+                    "place": TargetRef("actor_b"),
+                },
+            }
+        ]
+
+    def test_subtask_queue_single_step_policy_switches_without_query(
+        self, monkeypatch
+    ):
+        env, _ = self.build_queue_runtime(monkeypatch)
+        result = EvaluatorCfg(
+            task_name="place_a2b", asset_root="/assets", num_rounds=2
+        )().evaluate(_QueueSingleStepPolicy())
+        episode = result.episode_results[0]
+
+        assert episode.success is True
+        assert [action["instruction"] for action in env.step_calls] == [
+            "actor_a to actor_b at step 0",
+            *["actor_b to actor_a at step 1"] * 3,
+        ]
+
+    @pytest.mark.parametrize(
+        ("budgets", "success", "steps", "reason"),
+        [
+            ([1, 2], False, 3, "subtask_max_steps"),
+            ([1, 3], True, 4, "success"),
+        ],
+    )
+    def test_subtask_queue_round_budgets_counts_from_each_activation(
+        self, monkeypatch, budgets, success, steps, reason
+    ):
+        self.build_queue_runtime(monkeypatch)
+        result = EvaluatorCfg(
+            task_name="place_a2b",
+            asset_root="/assets",
+            num_rounds=2,
+            max_steps=6,
+            subtask_max_steps=budgets,
+        )().evaluate(_QueueSingleStepPolicy())
+        episode = result.episode_results[0]
+
+        assert (episode.success, episode.steps, episode.stop_reason) == (
+            success,
+            steps,
+            reason,
+        )
+        assert [
+            (record["max_step"], record["start_step"], record["end_step"])
+            for record in episode.metrics["subtasks"]
+        ] == [(1, 1, 1), (budgets[1], 2, steps)]
+
+    @pytest.mark.parametrize("first_success_step", [1, 100])
+    def test_subtask_queue_global_and_local_exhaustion_keeps_global_reason(
+        self, monkeypatch, first_success_step
+    ):
+        env, task = self.build_queue_runtime(monkeypatch)
+        task.success_steps = [first_success_step, 100]
+        result = EvaluatorCfg(
+            task_name="place_a2b",
+            asset_root="/assets",
+            num_rounds=2,
+            max_steps=2,
+            subtask_max_steps=[2, 2],
+        )().evaluate(_QueueChunkPolicy())
+        episode = result.episode_results[0]
+
+        assert (episode.steps, episode.stop_reason) == (2, "max_steps")
+        assert episode.metrics["subtasks"][1]["start_step"] is None
+
+    @pytest.mark.parametrize("budgets", [[1, None], [1, 2]])
+    def test_subtask_queue_round_budgets_are_in_recording_metadata(
+        self, monkeypatch, budgets
+    ):
+        env, _ = self.build_queue_runtime(monkeypatch)
+        env.record_manager = _StubRecordManager()
+        result = EvaluatorCfg(
+            task_name="place_a2b",
+            asset_root="/assets",
+            num_rounds=2,
+            subtask_max_steps=budgets,
+        )().evaluate(_QueueSingleStepPolicy())
+        episode = result.episode_results[0]
+        metadata = env.record_manager.recorded_episodes[0]["meta_dict"]
+
+        assert [record["max_step"] for record in metadata["subtasks"]] == [
+            record["max_step"] for record in episode.metrics["subtasks"]
+        ]
+
+    @pytest.mark.parametrize("next_budget", [None, 2])
+    def test_subtask_queue_timeout_then_success_keeps_failed_round_result(
+        self, monkeypatch, next_budget
+    ):
+        env, task = self.build_queue_runtime(monkeypatch)
+        task.success_steps = [100, 4]
+        result = EvaluatorCfg(
+            task_name="place_a2b",
+            asset_root="/assets",
+            num_rounds=2,
+            max_steps=6,
+            subtask_max_steps=[2, next_budget],
+        )().evaluate(_QueueChunkPolicy())
+        episode = result.episode_results[0]
+
+        assert (
+            episode.success,
+            episode.progress,
+            episode.steps,
+            episode.stop_reason,
+            episode.metrics["task_progress_ordered"],
+        ) == (False, 0.5, 4, "subtasks_completed", 0.0)
+        assert [
+            (
+                record["success"],
+                record["progress"],
+                record["start_step"],
+                record["end_step"],
+                record["instruction"],
+            )
+            for record in episode.metrics["subtasks"]
+        ] == [
+            (False, 0.0, 1, 2, "actor_a to actor_b at step 0"),
+            (True, 1.0, 3, 4, "actor_b to actor_a at step 2"),
+        ]
+
+    @pytest.mark.parametrize(
+        (
+            "success_steps",
+            "num_rounds",
+            "max_steps",
+            "successes",
+            "ordered",
+            "reason",
+        ),
+        [
+            ([1, 4], 2, 6, [True, False], 0.5, "subtask_max_steps"),
+            ([100, 2], 2, 6, [False, True], 0.0, "subtasks_completed"),
+            ([1, 2], 3, 6, [True, True, True], 1.0, "success"),
+            ([1, 100], 3, 6, [True, False, True], 1 / 3, "subtasks_completed"),
+            ([100, 2], 3, 6, [False, True, False], 0.0, "subtask_max_steps"),
+            (
+                [100, 100],
+                3,
+                6,
+                [False, False, False],
+                0.0,
+                "subtask_max_steps",
+            ),
+            ([1, 2], 3, 2, [True, True, False], 2 / 3, "max_steps"),
+        ],
+    )
+    def test_subtask_queue_round_outcomes_preserves_ordered_progress(
+        self,
+        monkeypatch,
+        success_steps,
+        num_rounds,
+        max_steps,
+        successes,
+        ordered,
+        reason,
+    ):
+        env, task = self.build_queue_runtime(monkeypatch)
+        task.success_steps = success_steps
+        env.record_manager = _StubRecordManager()
+        result = EvaluatorCfg(
+            task_name="place_a2b",
+            asset_root="/assets",
+            num_rounds=num_rounds,
+            max_steps=max_steps,
+            subtask_max_steps=[1] * num_rounds,
+        )().evaluate(_QueueSingleStepPolicy())
+        episode = result.episode_results[0]
+        metadata = env.record_manager.recorded_episodes[0]["meta_dict"]
+
+        assert (
+            episode.success,
+            episode.progress,
+            episode.steps,
+            episode.stop_reason,
+            episode.metrics["task_progress_ordered"],
+        ) == (
+            all(successes),
+            sum(successes) / num_rounds,
+            min(max_steps, num_rounds),
+            reason,
+            ordered,
+        )
+        assert [
+            record["success"] for record in episode.metrics["subtasks"]
+        ] == successes
+        assert metadata["task_progress_ordered"] == ordered
+
+    @pytest.mark.parametrize(
+        ("outcomes", "max_steps", "progress", "ordered"),
+        [
+            (
+                [(True, 1.0), (False, 0.5), (True, 1.0), (False, 0.0)],
+                4,
+                0.625,
+                0.375,
+            ),
+            (
+                [(False, 0.5), (True, 1.0), (True, 1.0), (False, 0.0)],
+                4,
+                0.625,
+                0.125,
+            ),
+            (
+                [(False, 1.0), (True, 1.0), (True, 1.0), (True, 1.0)],
+                4,
+                1.0,
+                0.25,
+            ),
+            (
+                [(True, 1.0), (False, 0.5), (True, 1.0), (True, 1.0)],
+                2,
+                0.375,
+                0.375,
+            ),
+        ],
+        ids=[
+            "four-round-example",
+            "first-failure",
+            "full-progress",
+            "unstarted",
+        ],
+    )
+    def test_subtask_queue_first_failure_includes_partial_ordered_progress(
+        self, monkeypatch, outcomes, max_steps, progress, ordered
+    ):
+        env, _ = self.build_queue_runtime(
+            monkeypatch, task_type=_ProgressQueueTask, outcomes=outcomes
+        )
+        env.record_manager = _StubRecordManager()
+
+        episode = (
+            EvaluatorCfg(
+                task_name="place_a2b",
+                asset_root="/assets",
+                num_rounds=len(outcomes),
+                max_steps=max_steps,
+                subtask_max_steps=[1] * len(outcomes),
+            )()
+            .evaluate(_QueueSingleStepPolicy())
+            .episode_results[0]
+        )
+        metadata = env.record_manager.recorded_episodes[0]["meta_dict"]
+
+        assert (
+            episode.success,
+            episode.progress,
+            episode.metrics["task_progress_ordered"],
+        ) == (False, progress, ordered)
+        assert (
+            metadata["task_progress"],
+            metadata["task_progress_ordered"],
+        ) == (progress, ordered)
+
+    @pytest.mark.parametrize("env_stop", [None, "terminated", "truncated"])
+    def test_subtask_queue_final_budget_step_success_overrides_other_stops(
+        self, monkeypatch, env_stop
+    ):
+        flags = {} if env_stop is None else {env_stop: True}
+        env = _StubStepEnv(
+            episodes=[[_StepState()] * 3 + [_StepState(**flags)]]
+        )
+        orchard = _StubOrchardEnv(env=env, success_steps=[])
+        orchard.task = _QueueTask()
+        self.patch_runtime(monkeypatch, tasks=[orchard])
+        result = EvaluatorCfg(
+            task_name="place_a2b",
+            asset_root="/assets",
+            num_rounds=2,
+            max_steps=4,
+            subtask_max_steps=[None, 1],
+        )().evaluate(_QueueChunkPolicy())
+        episode = result.episode_results[0]
+
+        assert (episode.success, episode.steps, episode.stop_reason) == (
+            True,
+            4,
+            "success",
+        )
+
+    @pytest.mark.parametrize(
+        ("first_success_step", "stop_step", "local_limit"),
+        [(1, 1, False), (1, 3, False), (100, 2, True)],
+    )
+    @pytest.mark.parametrize("stop_reason", ["terminated", "truncated"])
+    def test_subtask_queue_env_stop_leaves_next_round_unstarted(
+        self,
+        monkeypatch,
+        stop_reason,
+        stop_step,
+        local_limit,
+        first_success_step,
+    ):
+        env = _StubStepEnv(
+            episodes=[
+                [_StepState() for _ in range(stop_step - 1)]
+                + [_StepState(**{stop_reason: True})]
+            ]
+        )
+        orchard = _StubOrchardEnv(env=env, success_steps=[])
+        orchard.task = _QueueTask()
+        orchard.task.success_steps[0] = first_success_step
+        self.patch_runtime(monkeypatch, tasks=[orchard])
+        result = EvaluatorCfg(
+            task_name="place_a2b",
+            asset_root="/assets",
+            num_rounds=2,
+            subtask_max_steps=[stop_step, None] if local_limit else None,
+        )().evaluate(_QueueChunkPolicy())
+        episode = result.episode_results[0]
+
+        assert (episode.success, episode.steps, episode.stop_reason) == (
+            False,
+            stop_step,
+            stop_reason,
+        )
+        assert (
+            episode.metrics["subtasks"][0]["success"],
+            episode.metrics["subtasks"][0]["end_step"],
+        ) == (first_success_step == 1, stop_step)
+        assert episode.metrics["subtasks"][1]["start_step"] is None
+
+    @pytest.mark.parametrize(
+        ("task_options", "message"),
+        [
+            ({"fixed_horizon": True}, "fixed_horizon"),
+            ({"support_queue": False}, "_QueueTask"),
+        ],
+    )
+    def test_subtask_queue_unsupported_task_raises_configuration_error(
+        self,
+        monkeypatch,
+        task_options,
+        message,
+    ):
+        env, _ = self.build_queue_runtime(monkeypatch, **task_options)
+        with EvaluatorCfg(
+            task_name="place_a2b",
+            asset_root="/assets",
+            episode_num=1,
+            num_rounds=2,
+        )() as evaluator:
+            with pytest.raises(ValueError, match=message):
+                evaluator.evaluate(_QueueSingleStepPolicy())
+
+        assert env.step_calls == []
+
+    def test_subtask_queue_runtime_error_preserves_following_episodes(
+        self, monkeypatch
+    ):
+        class FailingEnv(_StubStepEnv):
+            def step(self, action=None):
+                if action is not None:
+                    raise RuntimeError("simulation step failed")
+                return super().step(action)
+
+        envs = [
+            FailingEnv(episodes=[[]]),
+            _StubStepEnv(episodes=[[_StepState() for _ in range(4)]]),
+        ]
+        orchards = []
+        for env in envs:
+            orchard = _StubOrchardEnv(env=env, success_steps=[])
+            orchard.task = _QueueTask()
+            orchards.append(orchard)
+        self.patch_runtime(monkeypatch, tasks=orchards)
+        with EvaluatorCfg(
+            task_name="place_a2b",
+            asset_root="/assets",
+            num_rounds=2,
+            episode_num=2,
+        )() as evaluator:
+            result = evaluator.evaluate(_QueueSingleStepPolicy())
+
+        assert [episode.stop_reason for episode in result.episode_results] == [
+            "episode_error:RuntimeError",
+            "success",
+        ]
+
+    def test_subtask_queue_single_round_keeps_declared_targets_and_metrics(
+        self, monkeypatch
+    ):
+        env, _ = self.build_queue_runtime(monkeypatch)
+        result = EvaluatorCfg(
+            task_name="place_a2b",
+            asset_root="/assets",
+            num_rounds=1,
+            max_steps=6,
+        )().evaluate(_QueueChunkPolicy())
+        episode = result.episode_results[0]
+
+        assert (episode.success, episode.steps, episode.instruction) == (
+            True,
+            4,
+            "actor_b to actor_a at step 0",
+        )
+        assert episode.metrics["criteria_reached"] == {"placed": True}
+        assert "subtasks" not in episode.metrics
+
+    def test_subtask_queue_incomplete_chunk_rollover_keeps_policy_state(
+        self, monkeypatch
+    ):
+        env = _StubStepEnv(episodes=[[_StepState() for _ in range(8)]])
+        orchard = _StubOrchardEnv(env=env, success_steps=[])
+        orchard.task = _QueueTask()
+        orchard.task.success_steps = [5, 8]
+        self.patch_runtime(monkeypatch, tasks=[orchard])
+        result = EvaluatorCfg(
+            task_name="place_a2b",
+            asset_root="/assets",
+            num_rounds=2,
+            max_steps=8,
+        )().evaluate(_StatefulQueueChunkPolicy())
+
+        assert (
+            result.episode_results[0].success,
+            result.episode_results[0].steps,
+        ) == (True, 8)
+        assert env.step_calls == [
+            {
+                "instruction": "actor_a to actor_b at step 0",
+                "offset": offset,
+                "session": 1,
+            }
+            for offset in [0, 1, 2, 0, 1, 2]
+        ] + [
+            {
+                "instruction": "actor_b to actor_a at step 6",
+                "offset": offset,
+                "session": 2,
+            }
+            for offset in [0, 1]
+        ]
+
+    @pytest.mark.parametrize(
+        "stop_reason",
+        ["max_steps", "terminated", "truncated", "subtask_max_steps"],
+    )
+    def test_subtask_queue_unfinished_round_keeps_terminal_progress_snapshot(
+        self, monkeypatch, stop_reason
+    ):
+        class PartialQueueTask(_QueueTask):
+            def build_validator(self, context=None):
+                store = MetricStore(
+                    RoleScope.from_entities(("actor_a", "actor_b"))
+                )
+                return Validator(
+                    criteria=[lambda env: True, lambda env: False],
+                    criteria_name=["reached", "placed"],
+                    context=context,
+                    checker_suite=SceneCheckerSuite((_QueueChecker(),)),
+                    metric_store=store,
+                )
+
+        flags = (
+            {stop_reason: True}
+            if stop_reason in ("terminated", "truncated")
+            else {}
+        )
+        max_steps = 6 if stop_reason == "subtask_max_steps" else 3
+        env = _StubStepEnv(
+            episodes=[
+                [_StepState() for _ in range(max_steps - 1)]
+                + [_StepState(**flags)]
+            ]
+        )
+        orchard = _StubOrchardEnv(env=env, success_steps=[])
+        orchard.task = PartialQueueTask()
+        self.patch_runtime(monkeypatch, tasks=[orchard])
+        with EvaluatorCfg(
+            task_name="place_a2b",
+            asset_root="/assets",
+            num_rounds=2,
+            max_steps=max_steps,
+            subtask_max_steps=[3, None],
+        )() as evaluator:
+            episode = evaluator.evaluate(_QueueChunkPolicy()).episode_results[
+                0
+            ]
+        first = episode.metrics["subtasks"][0]
+
+        assert (
+            episode.success,
+            episode.progress,
+            episode.stop_reason,
+            episode.steps,
+            episode.metrics["task_progress_ordered"],
+            first["progress"],
+            first["end_step"],
+            first["stage_scores"],
+        ) == (
+            False,
+            0.5 if stop_reason == "subtask_max_steps" else 0.25,
+            "max_steps" if stop_reason == "subtask_max_steps" else stop_reason,
+            max_steps,
+            0.25,
+            0.5,
+            3,
+            {"reached": 0.5, "placed": 0.0},
+        )
+        assert first["checker_summary"]["global"] == {
+            f"observed_step_{step}": True for step in (1, 2, 3)
+        }
+        if stop_reason == "subtask_max_steps":
+            second = episode.metrics["subtasks"][1]
+            assert (
+                second["start_step"],
+                second["end_step"],
+                second["checker_summary"]["global"],
+            ) == (
+                4,
+                6,
+                {f"observed_step_{step}": True for step in (4, 5, 6)},
+            )
+
+    def test_subtask_queue_old_chunk_moves_target_keeps_success_snapshot(
+        self, monkeypatch
+    ):
+        env = _MovingQueueEnv(episodes=[[_StepState() for _ in range(4)]])
+        orchard = _StubOrchardEnv(env=env, success_steps=[])
+        orchard.task = _TransientPlacementQueueTask()
+        self.patch_runtime(monkeypatch, tasks=[orchard])
+        result = EvaluatorCfg(
+            task_name="place_a2b",
+            asset_root="/assets",
+            num_rounds=2,
+            max_steps=4,
+        )().evaluate(_QueueChunkPolicy())
+        first = result.episode_results[0].metrics["subtasks"][0]
+
+        assert (first["success"], first["progress"], first["end_step"]) == (
+            True,
+            1.0,
+            3,
+        )
+        assert first["metrics"]["criteria_met_now"] == {"placed": True}
+        assert first["checker_summary"]["global"] == {"observed_step_1": True}
+
+    def evaluate_moving_queue(self, monkeypatch):
+        env = _MovingQueueEnv(episodes=[[_StepState() for _ in range(6)]])
+        orchard = _StubOrchardEnv(env=env, success_steps=[])
+        orchard.task = _RelativeHeightQueueTask()
+        self.patch_runtime(monkeypatch, tasks=[orchard])
+        env.record_manager = _StubRecordManager()
+        result = EvaluatorCfg(
+            task_name="place_a2b",
+            asset_root="/assets",
+            num_rounds=2,
+            max_steps=6,
+        )().evaluate(_QueueChunkPolicy())
+        return (
+            result.episode_results[0],
+            env.record_manager.recorded_episodes[0]["meta_dict"],
+        )
+
+    def test_subtask_queue_relative_height_uses_chunk_end_snapshot(
+        self, monkeypatch
+    ):
+        episode, _ = self.evaluate_moving_queue(monkeypatch)
+
+        assert (episode.success, episode.steps) == (True, 5)
+        assert (
+            episode.metrics["subtasks"][1]["start_step"],
+            episode.metrics["subtasks"][1]["end_step"],
+        ) == (4, 5)
+
+    def test_subtask_queue_moving_scene_metadata_keeps_episode_initial_pose(
+        self, monkeypatch
+    ):
+        _, meta_dict = self.evaluate_moving_queue(monkeypatch)
+
+        assert meta_dict["init_position"]["actor_a"] == pytest.approx(
+            [0.0, 0.1, 0.2, 1.0, 0.0, 0.0, 0.0]
+        )
+        assert meta_dict["final_position"]["actor_a"] == pytest.approx(
+            [0.3, 0.4, 5.0, 1.0, 0.0, 0.0, 0.0]
+        )
 
     def test_swap_resets_every_episode_of_a_scene_from_one_seed(
         self,
@@ -1200,6 +2666,70 @@ class TestEvaluator:
         assert len(env.step_calls) == 1
 
     @pytest.mark.parametrize(
+        ("placed_by_frame", "stop_reason", "steps", "progress"),
+        [
+            ([{2, 3}, {0, 1, 2, 3}, set()], "success", 2, 1.0),
+            ([set(), {0, 1}, {0, 1, 2, 3}], "success", 3, 1.0),
+            ([{3}, {0, 1}, {0, 1, 2}], "max_steps", 3, 0.75),
+        ],
+        ids=["early-success", "last-step-success", "timeout-ignores-history"],
+    )
+    def test_sorting_episode_frame_sequence_reports_terminal_result(
+        self, monkeypatch, placed_by_frame, stop_reason, steps, progress
+    ):
+        from robo_orchard_sim.orchard_env.task_templates.sorting_score import (
+            SortingValidator,
+        )
+
+        goals = tuple((f"item_{index}", "tray") for index in range(4))
+        env = _StubStepEnv(episodes=[[_StepState() for _ in placed_by_frame]])
+        orchard = _StubOrchardEnv(env=env, success_steps=[])
+
+        def observe(env, context, scope, env_idx=0):
+            current = placed_by_frame[env.current_step - 1]
+            return SceneMetrics(
+                unary={"contacted": {item: False for item, _ in goals}},
+                binary={
+                    "within_xy": {
+                        goal: index in current
+                        for index, goal in enumerate(goals)
+                    }
+                },
+            )
+
+        def build_validator(context=None):
+            validator = SortingValidator(goals, context=context)
+            validator.checker_suite = SimpleNamespace(
+                evaluate=observe, reset=lambda: None
+            )
+            return validator
+
+        orchard.task.build_validator = build_validator
+        self.patch_runtime(monkeypatch, tasks=[orchard])
+        result = EvaluatorCfg(
+            task_name="sorting",
+            asset_root="/tmp/assets",
+            max_steps=len(placed_by_frame),
+        )().evaluate(_StubPolicy())
+        episode = result.episode_results[0]
+        assert (
+            episode.success,
+            episode.stop_reason,
+            len(env.step_calls),
+            episode.progress,
+            episode.metrics["criteria_reached"],
+        ) == (
+            stop_reason == "success",
+            stop_reason,
+            steps,
+            progress,
+            {
+                item: index in placed_by_frame[steps - 1]
+                for index, (item, _) in enumerate(goals)
+            },
+        )
+
+    @pytest.mark.parametrize(
         ("stop_reason", "terminated", "truncated"),
         [
             ("terminated", True, False),
@@ -1241,11 +2771,8 @@ class TestEvaluator:
             ]
         )
         orchard_env = _StubOrchardEnv(env=env, success_steps=[1])
-        orchard_env.task.instruction = InstructionWrapper("empty")
-        validator = _StubCounterfactualValidator()
-        orchard_env.task.build_validator = lambda context=None: validator
-        orchard_env.task.build_instruction_context = (
-            lambda env, actor_description_seed, context=None: {}
+        orchard_env.task.build_validator = lambda context=None: (
+            _StubCounterfactualValidator()
         )
         self.patch_runtime(monkeypatch, tasks=[orchard_env])
         evaluator = EvaluatorCfg(
@@ -1255,16 +2782,62 @@ class TestEvaluator:
             max_steps=3,
         )()
 
-        policy = _ObservationCapturingPolicy()
-        result = evaluator.evaluate(policy)
+        result = evaluator.evaluate(_StubPolicy())
 
         episode = result.episode_results[0]
         assert (
             episode.success,
             episode.steps,
             episode.stop_reason,
-            validator.finalize_calls,
-        ) == (True, 3, "max_steps", 1)
+            episode.metrics["counterfactual"],
+        ) == (True, 3, "max_steps", {"finalized": True})
+
+    def test_step_data_recording_fixed_horizon_uses_finalized_progress(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        env = _StubStepEnv(episodes=[[_StepState() for _ in range(3)]])
+        orchard = _StubOrchardEnv(env=env, success_steps=[1])
+        orchard.task.build_validator = lambda context=None: (
+            _StubCounterfactualValidator()
+        )
+        self.patch_runtime(monkeypatch, tasks=[orchard])
+        record_module = types.ModuleType(
+            "robo_orchard_sim.ext.envs.managers.record"
+        )
+        record_module.ManualRecordControllerCfg = SimpleNamespace
+        monkeypatch.setitem(sys.modules, record_module.__name__, record_module)
+        EvaluatorCfg(
+            task_name="place_a2b",
+            asset_root="/assets",
+            max_steps=3,
+            enable_recording=True,
+        )().evaluate(_StubPolicy())
+
+        metadata = env.record_manager.recorded_episodes[0]["meta_dict"]
+        recorded_progress = [
+            frame["step"]["data"]["task_progress"]
+            for frame in env.record_manager.recorded_steps
+        ]
+        assert (recorded_progress, metadata["task_progress"]) == (
+            [0.0, 0.0, 1.0],
+            1.0,
+        )
+
+    def test_evaluate_empty_instruction_passes_empty_text_to_policy(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        env = _StubStepEnv(episodes=[[_StepState()]])
+        orchard = _StubOrchardEnv(env=env, success_steps=[1])
+        orchard.task.instruction = InstructionWrapper("empty")
+        orchard.task.build_instruction_context = (
+            lambda env, actor_description_seed, context=None: {}
+        )
+        self.patch_runtime(monkeypatch, tasks=[orchard])
+        policy = _ObservationCapturingPolicy()
+        EvaluatorCfg(
+            task_name="place_a2b", asset_root="/assets", max_steps=1
+        )().evaluate(policy)
+
         assert policy.observations_seen[0]["instruction"] == ""
 
     def test_evaluator_can_be_reused_for_multiple_evaluate_calls(
@@ -1416,6 +2989,15 @@ class TestEvaluator:
         assert [(ep.steps, ep.success) for ep in result.episode_results] == [
             (1, True)
         ] * 12
+        assert (
+            sum(
+                "data" in frame["step"]
+                for env in envs
+                if env.record_manager is not None
+                for frame in env.record_manager.recorded_steps
+            )
+            == count
+        )
 
     def test_evaluate_configures_recording_when_enabled(
         self,
@@ -1578,6 +3160,27 @@ class TestEvaluator:
         assert result.episode_results[0].stop_reason == "success"
         assert env.step_calls == [{"joint_action": 1}]
         assert len(record) == 0
+
+    def test_episode_policy_input_simulation_clock_preserves_step_time(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        env = _StubStepEnv(episodes=[[_StepState()] * 3])
+        orchard_env = _StubOrchardEnv(env=env, success_steps=[3])
+        self.patch_runtime(monkeypatch, tasks=[orchard_env])
+        evaluator = EvaluatorCfg(
+            task_name="place_a2b",
+            asset_root="/tmp/assets",
+            episode_num=1,
+            max_steps=3,
+        )()
+        policy = _ObservationCapturingPolicy()
+
+        evaluator.evaluate(policy)
+
+        assert [
+            (obs["timestamp_s"], obs["control_dt_s"])
+            for obs in policy.observations_seen
+        ] == [(0.0, 0.04), (0.04, 0.04), (0.08, 0.04)]
 
     def test_episode_policy_input_canonicalizes_and_translates_action(
         self,
@@ -1852,8 +3455,7 @@ class TestEvaluator:
 
         evaluator.evaluate(_StubPolicy())
 
-        assert env.record_manager.record_pre_reset_calls == 1
-        assert env.record_manager.episode_user_data_calls == [
+        assert env.record_manager.recorded_episodes == [
             {
                 "meta_dict": {
                     "init_position": {
@@ -1942,9 +3544,7 @@ class TestEvaluator:
             "seen",
         ]
         assert (
-            env.record_manager.episode_user_data_calls[0]["meta_dict"][
-                "instruction"
-            ]
+            env.record_manager.recorded_episodes[0]["meta_dict"]["instruction"]
             == "instruction-template-7-actor-7"
         )
 
@@ -2037,9 +3637,7 @@ class TestEvaluator:
             }
         ]
         assert (
-            env.record_manager.episode_user_data_calls[0]["meta_dict"][
-                "instruction"
-            ]
+            env.record_manager.recorded_episodes[0]["meta_dict"]["instruction"]
             == "instruction-template-7-actor-7"
         )
 
@@ -2202,7 +3800,7 @@ class TestEvaluator:
 
         evaluator.evaluate(_StubPolicy())
 
-        assert env.record_manager.episode_user_data_calls == [
+        assert env.record_manager.recorded_episodes == [
             {
                 "meta_dict": [
                     {
@@ -2421,7 +4019,6 @@ class TestEvaluator:
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        from robo_orchard_sim import benchmark
         from robo_orchard_sim.asset_manager.resolver.asset_resolver import (
             AssetResolutionError,
         )
@@ -2443,7 +4040,7 @@ class TestEvaluator:
                 success_steps=[1],
             )
 
-        monkeypatch.setattr(benchmark, "build_task", build_task)
+        self._patch_build_task(monkeypatch, build_task)
         evaluator = EvaluatorCfg(
             task_name="place_a2b_easy",
             asset_root="/tmp/assets",

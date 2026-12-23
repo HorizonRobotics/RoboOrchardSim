@@ -235,3 +235,126 @@ def test_checker_summary_reset_preserves_previous_snapshot():
         {"lifted": {"apple": True}},
         {},
     )
+
+
+def test_checker_summary_shared_anchor_regions_preserves_distinct_keys():
+    regions = tuple(
+        SceneBodyKey("fridge", "base", name) for name in ("lower", "upper")
+    )
+    store = MetricStore(RoleScope.from_entities(regions))
+    store.update(
+        SceneMetrics(
+            unary={"reached": dict(zip(regions, (True, False), strict=True))}
+        )
+    )
+    assert store.checker_summary()["unary"]["reached"] == {
+        "fridge/body:base/region:lower": True,
+        "fridge/body:base/region:upper": False,
+    }
+
+
+def test_bound_pair_selector_switches_and_repeat_reads_do_not_accumulate():
+    from robo_orchard_sim.task_components.role_registry import (
+        RoleRegistry,
+        TargetRef,
+    )
+    from robo_orchard_sim.task_components.validators.context import (
+        ValidatorContext,
+    )
+    from robo_orchard_sim.task_components.validators.metrics import (
+        BoundRolePairMetricSelector,
+        GlobalMetricSelector,
+    )
+
+    regions = tuple(
+        SceneBodyKey("fridge", "base", name) for name in ("lower", "upper")
+    )
+    store = MetricStore(
+        RoleScope.from_role_members(
+            {"pick": ("apple", "mug"), "place": regions}
+        )
+    )
+    registry = RoleRegistry()
+    registry.bind_one(0, "place", TargetRef("fridge"))
+    selector = BoundRolePairMetricSelector(
+        metric_store=store,
+        context=ValidatorContext(robot=None, role_registry=registry),
+        subject_role="pick",
+        object_role="place",
+        metric="placement_geometry",
+        object_entities_resolver=lambda env, target: regions,
+        gate=GlobalMetricSelector(metric_store=store, metric="released"),
+        dwell_steps=2,
+    )
+    results = []
+    for subject, region_index, released in (
+        ("apple", 0, True),
+        ("apple", 1, True),
+        ("mug", 1, True),
+        ("apple", 1, True),
+        ("apple", 1, False),
+        ("apple", 1, True),
+        ("apple", 1, True),
+    ):
+        registry.bind_one(0, "pick", TargetRef(subject))
+        store.update(
+            SceneMetrics(
+                binary={
+                    "placement_geometry": {
+                        (subject, regions[region_index]): True
+                    }
+                },
+                global_values={"released": released},
+            )
+        )
+        results.append((selector(None), selector(None)))
+    assert results == [(False, False)] * 6 + [(True, True)]
+    selector.reset()
+    assert selector(None) is False
+
+
+@pytest.mark.parametrize("in_scope", [False, True])
+def test_bound_role_pair_explicit_entity_resolver_enforces_scope(in_scope):
+    from robo_orchard_sim.task_components.role_registry import (
+        RoleRegistry,
+        TargetRef,
+    )
+    from robo_orchard_sim.task_components.validators.context import (
+        ValidatorContext,
+    )
+    from robo_orchard_sim.task_components.validators.metrics import (
+        BoundRolePairMetricSelector,
+    )
+
+    body = SceneBodyKey("objects/drawer", "upper_body")
+    scope_body = body if in_scope else SceneBodyKey("objects/drawer", "handle")
+    scope = RoleScope.from_role_members(
+        {
+            "pick": ("objects/banana",),
+            "place": (scope_body,),
+        }
+    )
+    store = MetricStore(scope)
+    store.update(
+        SceneMetrics(
+            binary={
+                "within_xy": {("objects/banana", scope_body): True},
+            }
+        )
+    )
+    registry = RoleRegistry()
+    registry.bind_one(0, "pick", TargetRef("objects/banana"))
+    registry.bind_one(0, "place", TargetRef("objects/drawer", "upper drawer"))
+    selector = BoundRolePairMetricSelector(
+        metric_store=store,
+        context=ValidatorContext(robot=None, role_registry=registry),
+        subject_role="pick",
+        object_role="place",
+        metric="within_xy",
+        entity_resolvers={"place": lambda env, target: body},
+    )
+    if in_scope:
+        assert selector(None) is True
+    else:
+        with pytest.raises(ValueError, match="outside"):
+            selector(None)

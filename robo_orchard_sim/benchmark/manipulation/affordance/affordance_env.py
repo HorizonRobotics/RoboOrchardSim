@@ -38,6 +38,47 @@ class AffordanceTaskDefinition(TaskDefinition):
     namespace = "affordance"
     config_path = str(_CONFIG_PATH)
 
+    @classmethod
+    def explicit_asset_constraints(cls, *, config_path, role_bindings):
+        """Keep the joint-count filter for default sampling, not bindings."""
+        configs = super().explicit_asset_constraints(
+            config_path=config_path, role_bindings=role_bindings
+        )
+        target = role_bindings.get("primary")
+        if (
+            config_path is None
+            and target is not None
+            and target.semantic_name is not None
+            and target.operation is not None
+        ):
+            primary_filter = configs.get("primary", {}).get("filter", {})
+            if "tags" in primary_filter:
+                primary_filter["tags"] = [
+                    tag
+                    for tag in primary_filter["tags"]
+                    if tag != "has_multi_joints"
+                ]
+        return configs
+
+    @classmethod
+    def build_task_from_assets(
+        cls, *, assets, config_path=None, role_bindings=None
+    ):
+        """Reuse the original semantic-operation task on prepared assets."""
+        from robo_orchard_sim.orchard_env.task_templates import (
+            AffordanceTask,
+            AffordanceTaskParams,
+        )
+
+        return AffordanceTask(
+            assets=assets,
+            params=AffordanceTaskParams(
+                **cls.resolve_task_params(config_path=config_path)
+            ),
+            instruction=cls.resolve_instruction(config_path=config_path),
+            role_bindings=role_bindings,
+        )
+
     @staticmethod
     def _apply_light_reset_scene_overrides(scene, task_params) -> None:
         """Inject scene light overrides required by light randomization."""
@@ -104,10 +145,6 @@ class AffordanceTaskDefinition(TaskDefinition):
         """Build an affordance environment from resolved assets."""
         from robo_orchard_sim.orchard_env.assets.task_assets import TaskAssets
         from robo_orchard_sim.orchard_env.orchard_env import OrchardEnv
-        from robo_orchard_sim.orchard_env.task_templates.articulated.affordance_task import (  # noqa: E501
-            AffordanceTask,
-            AffordanceTaskParams,
-        )
 
         if resolver is None:
             raise ValueError(
@@ -121,20 +158,16 @@ class AffordanceTaskDefinition(TaskDefinition):
             )
 
         resolved = resolver.resolve(asset_configs)
-        task_params = AffordanceTaskParams(
-            **cls.resolve_task_params(config_path=config_path)
+        task = cls.build_task_from_assets(
+            assets=TaskAssets.from_resolved(resolved), config_path=config_path
         )
         scene = cls.resolve_scene(config_path=config_path)
-        cls._apply_light_reset_scene_overrides(scene, task_params)
+        cls._apply_light_reset_scene_overrides(scene, task.params)
 
         return OrchardEnv(
             scene=scene,
             embodiment=cls.resolve_embodiment(config_path=config_path),
-            task=AffordanceTask(
-                assets=TaskAssets.from_resolved(resolved),
-                params=task_params,
-                instruction=cls.resolve_instruction(config_path=config_path),
-            ),
+            task=task,
         )
 
 

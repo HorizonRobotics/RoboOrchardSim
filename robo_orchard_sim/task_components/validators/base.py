@@ -43,6 +43,8 @@ class ValidatorOutput:
     # Actual rubric contributions, before the success-to-full-score override.
     # Validators with only a terminal rubric leave this empty.
     stage_scores: dict[str, float] = field(default_factory=dict)
+    failed: bool = field(default=False, repr=False)
+    failure_reason: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,6 +65,9 @@ class Validator:
     """Validators compute success/progress by inspecting simulation state.
 
     They're called after each step and on reset to populate info dict.
+
+    Fixed-horizon evaluators finalize at the step limit unless an explicit
+    failed output ends the episode early.
 
     """
 
@@ -127,6 +132,8 @@ class Validator:
         self.config = kwargs
         self.criteria = criteria
         self.criteria_reached = [False] * len(criteria)
+        self._latched_by_env = {}
+        self._scored_env = 0
         self.criteria_name = criteria_name
         self.context = context
         self.checker_suite = checker_suite
@@ -151,6 +158,9 @@ class Validator:
                 f"progress_criteria has out-of-range indices: {out_of_range}."
             )
         self.progress_criteria = tuple(progress_criteria)
+
+    def prepare(self, env: "IsaacManagerBasedEnv") -> None:
+        """Prepare runtime observation resources before the first action."""
 
     def _call_criterion(self, criterion: Callable, env, env_idx: int) -> bool:
         """Call criteria with env_idx when the callable supports it."""
@@ -194,6 +204,24 @@ class Validator:
             )
             self.metric_store.update(observed_metrics)
 
+        return self.score(env, env_idx)
+
+    def score(self, env, env_idx: int = 0) -> ValidatorOutput:
+        """Advance this rubric once from its current observations."""
+        if env_idx != self._scored_env:
+            self._latched_by_env[self._scored_env] = (
+                self.criteria_reached,
+                self.independent_criteria_reached,
+            )
+            if env_idx not in self._latched_by_env:
+                self._latched_by_env[env_idx] = (
+                    [False] * len(self.criteria),
+                    [False] * len(self.criteria_name),
+                )
+            self.criteria_reached, self.independent_criteria_reached = (
+                self._latched_by_env[env_idx]
+            )
+            self._scored_env = env_idx
         metrics = {}
         num_criteria = len(self.criteria)
         metrics["criteria_met_now"] = {}
@@ -271,6 +299,8 @@ class Validator:
 
     def reset(self):
         """Clear latched progress and every stateful criterion."""
+        self._latched_by_env.clear()
+        self._scored_env = 0
         self.criteria_reached = [False] * len(self.criteria)
         self.independent_criteria_reached = [False] * len(self.criteria_name)
         for criterion in [

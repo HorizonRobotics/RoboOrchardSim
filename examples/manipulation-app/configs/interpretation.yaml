@@ -1,0 +1,36 @@
+# Set ORCHARD_ASSET to the absolute path of the downloaded asset root.
+# If the index came from another machine, rebuild it once for local paths:
+# python -m robo_orchard_sim.asset_manager.registry.build_index \
+#   --asset-root "${ORCHARD_ASSET}/OBJECTS_v05"
+# Run from the sim repository root:
+#   python3 examples/manipulation-app/scripts/eval_policy.py \
+#       --eval-config examples/manipulation-app/configs/interpretation.yaml \
+#       --output-dir eval_result/interpretation_eval \
+#       --gpus 0,1,2,3
+policy:
+  model_type: server
+  model_yaml: robo_orchard_sim/policy/configs/server.yaml
+
+defaults:
+  asset_root: ${ORCHARD_ASSET}/OBJECTS_v05
+  episode_num: 1
+  max_steps: 1500
+  seed: 100000
+  negative_validation: true
+
+task_indexes:
+  - task_name: interpretation_intent
+    yaml:
+      - ${ORCHARD_ASSET}/configs/tasks/interpretation/index/intent_index.yaml
+  - task_name: interpretation_attribute
+    yaml:
+      - ${ORCHARD_ASSET}/configs/tasks/interpretation/index/attribute_index.yaml
+  - task_name: interpretation_spatial
+    yaml:
+      - ${ORCHARD_ASSET}/configs/tasks/interpretation/index/spatial_index.yaml
+  - task_name: interpretation_sorting
+    yaml:
+      - ${ORCHARD_ASSET}/configs/tasks/interpretation/index/sorting_index.yaml
+  - task_name: interpretation_exclusion
+    yaml:
+      - ${ORCHARD_ASSET}/configs/tasks/interpretation/index/exclusion_index.yaml

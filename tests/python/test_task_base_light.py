@@ -155,9 +155,10 @@ class _StubAssets:
         return []
 
 
-def test_task_base_subclass_without_instruction_can_be_instantiated(
+@pytest.fixture
+def task_without_instruction(
     monkeypatch: pytest.MonkeyPatch,
-) -> None:
+):
     task_base = _load_task_base_with_stubbed_dependencies(monkeypatch)
 
     class _TaskWithoutInstruction(task_base):
@@ -185,12 +186,23 @@ def test_task_base_subclass_without_instruction_can_be_instantiated(
                 criteria_name=[],
             )
 
-    task = _TaskWithoutInstruction()
+    return _TaskWithoutInstruction()
 
+
+def test_task_base_subclass_without_instruction_can_be_instantiated(
+    task_without_instruction,
+) -> None:
     assert (
-        task.build_instruction_context(
+        task_without_instruction.build_instruction_context(
             env=None,
             actor_description_seed=7,
         )
         == {}
     )
+
+
+def test_task_base_unsupported_subtask_queue_raises_not_implemented_error(
+    task_without_instruction,
+) -> None:
+    with pytest.raises(NotImplementedError, match="does not support"):
+        task_without_instruction.build_subtask_queue(42, 2)

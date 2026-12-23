@@ -1,0 +1,18 @@
+RoboOrchardSim — Third-party notices
+
+NVIDIA RoboLab scene generation solver
+--------------------------------------
+Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+License: Apache License, Version 2.0 (see the repository's LICENSE file).
+
+Source: https://github.com/NVlabs/RoboLab
+Upstream revision: 9cce00cadd5dc575fd2b8ea3836f5bdcde574229
+Upstream directory: robolab/scene_gen/llm_scene_gen/
+
+This distribution includes the following files from that directory under
+robo_orchard_sim/scene_generation/core/:
+
+  predicates.py
+  spatial_solver.py (modified by Horizon Robotics)
+  physical_solver.py (modified by Horizon Robotics)
+  feedback_system.py (modified by Horizon Robotics)

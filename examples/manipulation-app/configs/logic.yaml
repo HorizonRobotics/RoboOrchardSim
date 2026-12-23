@@ -1,0 +1,77 @@
+# Run from the sim repository root:
+#   python3 examples/manipulation-app/scripts/eval_policy.py \
+#       --eval-config examples/manipulation-app/configs/logic.yaml \
+#       --output-dir eval_result/logic_eval \
+#       --gpus 0,1,2,3
+policy:
+  model_type: server
+  model_yaml: robo_orchard_sim/policy/configs/server.yaml
+
+defaults:
+  asset_root: ${ORCHARD_ASSET}/OBJECTS_v05
+  splits: ${ORCHARD_ASSET}/OBJECTS_v05/splits/panda_droid_split_v05.yaml
+  seeds_file: ${ORCHARD_ASSET}/OBJECTS_v05/splits/instructmove-0.5_seed_file.json
+  episode_num: 5
+  max_steps: 300
+  negative_validation: true
+
+tasks:
+  pick_color_or:
+    task_type: pick_attribute
+    yaml: robo_orchard_sim/benchmark/manipulation/semantic_pick/configs/pick_color_or.yaml
+    split_type: unseen_instance
+    max_steps: 200
+
+  pick_color_not:
+    task_type: pick_attribute
+    yaml: robo_orchard_sim/benchmark/manipulation/semantic_pick/configs/pick_color_not.yaml
+    split_type: unseen_instance
+    max_steps: 200
+
+  pick_category_or:
+    task_type: pick_category
+    yaml: robo_orchard_sim/benchmark/manipulation/semantic_pick/configs/pick_category_or.yaml
+    split_type: unseen_instance
+    max_steps: 200
+
+  pick_category_not:
+    task_type: pick_category
+    yaml: robo_orchard_sim/benchmark/manipulation/semantic_pick/configs/pick_category_not.yaml
+    split_type: unseen_instance
+    max_steps: 200
+
+  spatial_directions_or:
+    task_type: spatial_directions
+    yaml: robo_orchard_sim/benchmark/manipulation/spatial_relation/configs/spatial_directions_or.yaml
+    split_type: unseen_instance
+    max_steps: 200
+
+  spatial_directions_not:
+    task_type: spatial_directions
+    yaml: robo_orchard_sim/benchmark/manipulation/spatial_relation/configs/spatial_directions_not.yaml
+    split_type: unseen_instance
+    max_steps: 200
+
+  place_a2b_pick_or:
+    task_type: place_a2b
+    yaml: robo_orchard_sim/benchmark/manipulation/place_a2b/configs/place_a2b_pick_or.yaml
+    split_type: unseen_instance
+    max_steps: 300
+
+  place_a2b_pick_not:
+    task_type: place_a2b
+    yaml: robo_orchard_sim/benchmark/manipulation/place_a2b/configs/place_a2b_pick_not.yaml
+    split_type: unseen_instance
+    max_steps: 300
+
+  place_a2b_place_or:
+    task_type: place_a2b
+    yaml: robo_orchard_sim/benchmark/manipulation/place_a2b/configs/place_a2b_place_or.yaml
+    split_type: unseen_instance
+    max_steps: 300
+
+  place_a2b_place_not:
+    task_type: place_a2b
+    yaml: robo_orchard_sim/benchmark/manipulation/place_a2b/configs/place_a2b_place_not.yaml
+    split_type: unseen_instance
+    max_steps: 300

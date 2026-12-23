@@ -64,6 +64,9 @@ def _auto_default_workers() -> int:
 DEFAULT_WORKERS = _auto_default_workers()
 
 DEFAULT_CACHE_ROOT = Path("/tmp/.cache/robo_orchard_sim/asset_index")
+DEFAULT_LOCK_TIMEOUT_SECONDS = 60.0
+_LOCK_POLL_INTERVAL_SECONDS = 0.1
+_LOCK_DIR_ENV = "ROBO_ORCHARD_ASSET_INDEX_LOCK_DIR"
 
 
 def default_asset_index_path(asset_root: str | Path) -> Path:
@@ -85,26 +88,78 @@ def default_cache_index_path(asset_root: str | Path) -> Path:
     return DEFAULT_CACHE_ROOT / digest / INDEX_FILENAME
 
 
-def asset_index_lock_path(index_path: str | Path) -> Path:
-    """Return the persistent lock-file path for an asset index."""
+def asset_index_lock_path(
+    index_path: str | Path,
+    *,
+    lock_dir: str | Path | None = None,
+) -> Path:
+    """Return the persistent lock-file path for an asset index.
+
+    When ``lock_dir`` or ``ROBO_ORCHARD_ASSET_INDEX_LOCK_DIR`` is set, the
+    lock file is placed under that local directory keyed by the sha256 of the
+    resolved index path so callers can avoid FUSE ``flock`` contention.
+    """
     path = Path(index_path)
+    resolved_lock_dir = (
+        Path(lock_dir)
+        if lock_dir is not None
+        else (
+            Path(os.environ[_LOCK_DIR_ENV])
+            if os.environ.get(_LOCK_DIR_ENV)
+            else None
+        )
+    )
+    if resolved_lock_dir is not None:
+        digest = hashlib.sha256(
+            str(path.expanduser().resolve()).encode()
+        ).hexdigest()[:16]
+        return resolved_lock_dir / f"{digest}_{path.name}.lock"
     return path.with_name(f"{path.name}.lock")
 
 
 @contextmanager
-def asset_index_lock(index_path: str | Path) -> Iterator[None]:
-    """Hold the exclusive inter-process lock for an asset index.
+def asset_index_lock(
+    index_path: str | Path,
+    *,
+    timeout: float | None = DEFAULT_LOCK_TIMEOUT_SECONDS,
+    poll_interval: float = _LOCK_POLL_INTERVAL_SECONDS,
+    lock_dir: str | Path | None = None,
+) -> Iterator[None]:
+    """Hold the exclusive inter-process write lock for an asset index.
 
-    The lock file is intentionally persistent. Lock ownership is maintained
-    by the operating system and released automatically when the file
-    descriptor is closed, including when the owning process exits.
+    Uses non-blocking ``flock`` polling with a timeout so FUSE lock contention
+    raises a clear ``TimeoutError`` instead of hanging indefinitely. The lock
+    file is intentionally persistent; lock ownership is maintained by the OS
+    and released automatically when the file descriptor is closed.
     """
-    lock_path = asset_index_lock_path(index_path)
+    if timeout is not None and timeout < 0:
+        raise ValueError(f"timeout must be >= 0 or None, got {timeout}")
+    if poll_interval <= 0:
+        raise ValueError(f"poll_interval must be > 0, got {poll_interval}")
+
+    lock_path = asset_index_lock_path(index_path, lock_dir=lock_dir)
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with lock_path.open("a+b") as lock_file:
         wait_start = time.monotonic()
         logger.info("waiting for asset index lock at %s", lock_path)
-        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        while True:
+            try:
+                fcntl.flock(
+                    lock_file.fileno(),
+                    fcntl.LOCK_EX | fcntl.LOCK_NB,
+                )
+                break
+            except BlockingIOError:
+                elapsed = time.monotonic() - wait_start
+                if timeout is not None and elapsed >= timeout:
+                    raise TimeoutError(
+                        f"Timed out after {elapsed:.2f}s waiting for asset "
+                        f"index lock at {lock_path}"
+                    ) from None
+                sleep_for = poll_interval
+                if timeout is not None:
+                    sleep_for = min(sleep_for, max(0.0, timeout - elapsed))
+                time.sleep(sleep_for)
         logger.info(
             "acquired asset index lock at %s after %.3fs",
             lock_path,

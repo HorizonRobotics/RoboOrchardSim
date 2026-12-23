@@ -24,11 +24,10 @@ The current synthesis-ready task namespaces are:
 
 - `pick_category`
 - `pick_attribute`
-- `pick_disambiguation`
-- `place_a2b_easy`
-- `place_a2b_hard`
-- `spatial_pick_easy`
-- `spatial_place_a2b_easy`
+- `place_a2b`
+- `spatial_directions`
+- `spatial_near_far`
+- `stack_cubes`
 
 `affordance` and `joint_direction` are registered, but currently inherit the
 empty base atomic action plan. Show them as unavailable unless the current code
@@ -72,8 +71,6 @@ Useful existing implementations include:
 
 - `generate_graspable_asset_configs.py`: discover tagged assets, optionally
   filter by snapshot, split, or grasp success, and pin a target role by UUID.
-- `generate_layout_task_configs.py`: expand a base config over a count, range,
-  or tail selection of layout JSONs.
 - `generate_pick_attribute_configs.py`: generate category/UUID and attribute
   variants with optional distractor validation.
 
@@ -107,7 +104,7 @@ Before scheduling:
 
 1. Parse every YAML as a top-level mapping.
 2. Confirm every filename is unique and every listed path exists.
-3. Confirm the selected task accepts the YAML's asset roles and layout mode.
+3. Confirm the selected task accepts the YAML's asset roles and parameters.
 4. Confirm `embodiment.type` equals the user's selection.
 5. Confirm robot-specific joint fields belong to that embodiment.
 6. Confirm user-requested filters, splits, instructions, and randomization

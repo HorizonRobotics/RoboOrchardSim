@@ -99,6 +99,33 @@ def test_asset_index_lock_competing_descriptor_raises_blocking_io_error(
                 )
 
 
+def test_asset_index_lock_times_out_when_already_held(
+    mini_asset_root: Path,
+):
+    index_path = default_asset_index_path(mini_asset_root)
+    with asset_index_lock(index_path):
+        with pytest.raises(TimeoutError, match="Timed out"):
+            with asset_index_lock(
+                index_path,
+                timeout=0.05,
+                poll_interval=0.01,
+            ):
+                pass
+
+
+def test_asset_index_lock_path_uses_explicit_or_env_lock_dir(
+    mini_asset_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    index_path = default_asset_index_path(mini_asset_root)
+    local_dir = tmp_path / "local_locks"
+    monkeypatch.setenv("ROBO_ORCHARD_ASSET_INDEX_LOCK_DIR", str(local_dir))
+    lock_path = asset_index_lock_path(index_path)
+    assert lock_path.parent == local_dir
+    assert lock_path.name.endswith(f"{index_path.name}.lock")
+
+
 def test_parquet_has_schema_version_metadata(mini_asset_root: Path):
     build_asset_index(str(mini_asset_root))
     table = pq.read_table(default_asset_index_path(mini_asset_root))

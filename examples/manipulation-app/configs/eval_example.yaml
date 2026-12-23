@@ -15,13 +15,13 @@ evaluation_id: eval_001
 team_id: team_001
 #
 # Embodiment support (which robot can run which task):
-#   - franka:  place_a2b, spatial_pick
+#   - franka:  place_a2b, spatial_directions, spatial_near_far
 #   - piperx:  pick_category, pick_attribute, place_a2b
-# Pick the policy `model_yaml` that matches the embodiment you want.
+# For a remote policy, use a connection YAML pointing at the server.
 
 policy:
-  model_type: dummy # Support "dummy", "groot", "holobrain", "motus" and "server"
-  #model_yaml: robo_orchard_sim/policy/configs/groot_franka.yaml # See robo_orchard_sim/policy/configs
+  model_type: dummy # Use "server" for remote model inference.
+  # model_yaml: robo_orchard_sim/policy/configs/server.yaml  # Set host and port.
 
 # Optional GPU list; command-line --gpus overrides it.
 # execution:

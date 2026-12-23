@@ -18,6 +18,7 @@
 
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
+from typing import TYPE_CHECKING
 
 from robo_orchard_core.envs.managers.actions.action_manager import (
     ActionManagerCfg,
@@ -33,8 +34,11 @@ from robo_orchard_sim.ext.cfg_wrappers.sim.simulation_cfg import (
     RenderCfg,
     SimulationCfg,
 )
-from robo_orchard_sim.ext.envs.managers.record import RecordTermBaseCfg
 from robo_orchard_sim.ext.models.assets.asset_cfg import GroupAssetCfg
+
+if TYPE_CHECKING:
+    from robo_orchard_sim.ext.envs.managers.record import RecordTermBaseCfg
+    from robo_orchard_sim.ext.models.scenes.asset_scene import UsdSceneSource
 
 
 class SceneBase(ABC):
@@ -58,8 +62,8 @@ class SceneBase(ABC):
     def render_fps(self) -> int:
         """Rate at which cameras produce a frame.
 
-        Also drives ``render_interval``. Recording terms that emit
-        images follow this clock.
+        Drives ``render_interval`` and limits available image samples;
+        the image recording rate is configured independently.
         """
         return self._render_fps
 
@@ -67,9 +71,8 @@ class SceneBase(ABC):
     def step_fps(self) -> int:
         """Rate at which the simulation advances one step.
 
-        Also drives ``decimation``. Everything recorded that is not an
-        image -- joint states, transforms, object poses -- follows this
-        clock, since those are state that updates every step.
+        Drives ``decimation`` and limits available step-end samples;
+        recording rates are configured independently.
         """
         return self._step_fps
 
@@ -77,6 +80,10 @@ class SceneBase(ABC):
     def get_assets_cfg(self) -> dict[str, GroupAssetCfg]:
         """Return scene-owned assets grouped by namespace."""
         raise NotImplementedError
+
+    def get_usd_source(self) -> "UsdSceneSource | None":
+        """Return an optional source layer, without loading ordinary scenes."""
+        return None
 
     def get_sim_cfg(self) -> SimulationCfg:
         """Return scene-level simulation cfg."""
@@ -122,6 +129,6 @@ class SceneBase(ABC):
         """Return scene-level event cfg fragment."""
         return EventManagerCfg(terms={})
 
-    def get_record_terms(self) -> Mapping[str, RecordTermBaseCfg]:
+    def get_record_terms(self) -> Mapping[str, "RecordTermBaseCfg"]:
         """Return scene-level record term fragments."""
         return {}

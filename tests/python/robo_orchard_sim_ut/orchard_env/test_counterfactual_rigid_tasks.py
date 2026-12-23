@@ -304,7 +304,7 @@ def test_place_task_counterfactual_behavior_returns_expected_result(
         "objects/mug" if scenario == "different_subject" else "objects/apple"
     )
     env.scene[placed_subject].set_position(9.0, 0.0)
-    _set_gripper_open(env)
+    _clear_contacts(env)
     validator.evaluate(env)
 
     assert validator.finalize().success is expected

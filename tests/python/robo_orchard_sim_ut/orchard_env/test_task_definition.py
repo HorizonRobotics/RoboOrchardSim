@@ -307,10 +307,14 @@ def test_panda_droid_camera_override_after_custom_preserves_default_pose() -> (
     default = PandaDroidEmbodiment()
     ext2_offset = default.get_assets_cfg()["cameras"]["ext2_camera"].offset
 
-    assert tuple(ext2_offset.xyz) == (
-        0.2596757315060087,
-        -0.36626259649963777,
-        0.24849304837972613,
+    assert (
+        tuple(ext2_offset.xyz),
+        tuple(ext2_offset.quat),
+        ext2_offset.convention,
+    ) == (
+        (0.05, -0.57, 0.66),
+        (-0.399060, 0.805121, -0.393059, 0.195029),
+        "ros",
     )
 
 

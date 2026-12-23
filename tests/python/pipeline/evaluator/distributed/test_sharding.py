@@ -18,6 +18,7 @@
 from __future__ import annotations
 import importlib.util
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -95,6 +96,59 @@ def test_build_evaluation_shards_fallback_seed_pools_do_not_overlap():
     ]
 
     assert (len(candidates), len(set(candidates))) == (24, 24)
+
+
+@pytest.mark.parametrize("shard_count", [1, 3])
+def test_build_evaluation_shards_indexed_swap_keeps_seed_ranges_disjoint(
+    shard_count,
+):
+    merged_plan = _plan(episodes=5)
+    schedules = []
+    for config_index, config_path in enumerate(merged_plan.groups[0].configs):
+        plan = replace(
+            merged_plan,
+            groups=[
+                BatchGroup(f"group_{config_index:04d}", 100, [config_path])
+            ],
+        )
+        shards = build_evaluation_shards(
+            plan=plan,
+            task_name="pick",
+            shards_per_config=shard_count,
+            episodes_per_scene=2,
+            config_seed_scope=(config_index, 2),
+        )
+        primary_seeds = [
+            seed for shard in shards for seed, _ in shard.episode_keys()
+        ]
+        fallback_seeds = [
+            seed
+            for shard in shards
+            for seed in shard.candidate_scene_seeds()
+            if seed not in primary_seeds
+        ]
+        schedules.append((primary_seeds, fallback_seeds))
+
+    assert schedules == [
+        ([100, 100, 101, 101, 102], list(range(110, 116))),
+        ([105, 105, 106, 106, 107], list(range(116, 122))),
+    ]
+
+
+@pytest.mark.parametrize("seed", [-1, 2**32 - 5])
+def test_build_evaluation_shards_invalid_indexed_seed_range_raises_error(seed):
+    plan = replace(
+        _plan(episodes=1),
+        groups=[BatchGroup("group_0000", seed, ["task.yaml"])],
+    )
+
+    with pytest.raises(ValueError, match="pick.*candidate seed range"):
+        build_evaluation_shards(
+            plan=plan,
+            task_name="pick",
+            shards_per_config=1,
+            config_seed_scope=(0, 2),
+        )
 
 
 def test_validate_shard_result_resampled_seed_from_fallback_pool_succeeds():
@@ -206,6 +260,38 @@ def test_build_evaluation_shards_invalid_parallelism_raises_value_error(
             shards_per_config=shards_per_config,
             episodes_per_scene=episodes_per_scene,
         )
+
+
+def test_prepare_evaluation_shards_scene_overrides_preserve_worker_settings():
+    configs = tuple(
+        _EVAL_POLICY.TaskCfg(
+            name="scene",
+            task_type="composite",
+            asset_root="/assets",
+            yaml=f"config_{index}.yaml",
+            shards=2,
+            negative_validation=enabled,
+        )
+        for index, enabled in enumerate((True, False))
+    )
+    config = _EVAL_POLICY.EvalConfig(
+        policy=_EVAL_POLICY.PolicyCfg("dummy"),
+        execution=_EVAL_POLICY.ExecutionCfg(),
+        tasks=[_EVAL_POLICY.SceneTaskCfg("scene", configs)],
+    )
+    shards = _EVAL_POLICY.prepare_evaluation_shards(config, gpu_count=2)
+    manifest = EvaluationManifest("run", "dummy", tuple(shards["scene"]))
+    loaded = EvaluationManifest.from_payload(manifest.to_payload())
+    assert [
+        (
+            shard.config_index,
+            shard.negative_validation,
+            _EVAL_POLICY.worker_task_settings(config, shard)[
+                "negative_validation"
+            ],
+        )
+        for shard in loaded.shards
+    ] == [(0, True, True)] * 2 + [(1, False, False)] * 2
 
 
 def test_evaluation_manifest_round_trip_preserves_shards(
@@ -395,9 +481,11 @@ def test_eval_policy_failed_shard_preserves_completed_statistics(
     )
 
 
+@pytest.mark.parametrize("legacy_worker", [False, True])
 def test_eval_policy_distributed_success_preserves_leaderboard_summary(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    legacy_worker: bool,
 ) -> None:
     import json
     import subprocess
@@ -424,6 +512,9 @@ def test_eval_policy_distributed_success_preserves_leaderboard_summary(
             shard = next(s for s in manifest.shards if s.shard_id == shard_id)
             shard_dir = output / "pick" / "shards" / shard_id
             result_path = shard_dir / "eval_result.json"
+            shard_payload = shard.to_payload()
+            if legacy_worker:
+                del shard_payload["negative_validation"]
             result_path.write_text(
                 json.dumps(
                     {
@@ -449,7 +540,7 @@ def test_eval_policy_distributed_success_preserves_leaderboard_summary(
             (shard_dir / "shard_summary.json").write_text(
                 json.dumps(
                     {
-                        "shard": shard.to_payload(),
+                        "shard": shard_payload,
                         "configs": [{"eval_result_json": str(result_path)}],
                     }
                 )
@@ -572,3 +663,152 @@ def test_eval_policy_weighted_tasks_dispatches_expected_shards(
 
     # One GPU exposes queue order; concurrent starts may interleave.
     assert (dispatched if gpus == "0" else sorted(dispatched)) == expected
+
+
+@pytest.fixture
+def sharded_summary_eval(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import json
+    import subprocess
+    import time
+
+    task_yaml = tmp_path / "task.yaml"
+    task_yaml.write_text("{}\n")
+    config = tmp_path / "eval.yaml"
+    output = tmp_path / "results"
+
+    def run(*, gpus, ready_max_steps, slow_ready=None):
+        config.write_text(
+            "policy:\n  model_type: dummy\n"
+            f"defaults:\n  asset_root: {tmp_path}\n  episode_num: 2\n"
+            "tasks:\n  slow:\n    task_type: pick_category\n"
+            f"    yaml: {task_yaml}\n    max_steps: 100\n    shards: 1\n"
+            "  ready:\n    task_type: pick_category\n"
+            f"    yaml: {task_yaml}\n    max_steps: {ready_max_steps}\n"
+            "    shards: 2\n"
+        )
+
+        class WorkerProcess:
+            def __init__(self, cmd, *, stdout, **kwargs):
+                self.shard_dir = Path(stdout.name).parent
+                manifest = read_evaluation_manifest(
+                    self.shard_dir.parents[1] / "evaluation_manifest.json"
+                )
+                self.shard = next(
+                    shard
+                    for shard in manifest.shards
+                    if shard.shard_id == self.shard_dir.name
+                )
+                self.deadline = time.monotonic() + 3
+                self.returncode = None
+                self.cmd = cmd
+
+            def poll(self):
+                return self.returncode
+
+            def wait(self, timeout=None):
+                if (
+                    self.shard.task_name == "slow"
+                    and slow_ready is not None
+                    and not slow_ready()
+                    and time.monotonic() < self.deadline
+                ):
+                    time.sleep(timeout)
+                    raise subprocess.TimeoutExpired(self.cmd, timeout)
+                shard = self.shard
+                result_path = self.shard_dir / "eval_result.json"
+                seeds = list(
+                    shard.candidate_scene_seeds()[: shard.episode_count]
+                )
+                result_path.write_text(
+                    json.dumps(
+                        {
+                            "episode_results": [
+                                {
+                                    "seed": seed,
+                                    "success": True,
+                                    "progress": 1.0,
+                                }
+                                for seed in seeds
+                            ],
+                            "attempted_scene_seeds": seeds,
+                            "skipped_episodes": [],
+                        }
+                    )
+                )
+                (self.shard_dir / "shard_summary.json").write_text(
+                    json.dumps(
+                        {
+                            "shard": shard.to_payload(),
+                            "configs": [
+                                {"eval_result_json": str(result_path)}
+                            ],
+                        }
+                    )
+                )
+                self.returncode = 0
+                return self.returncode
+
+        monkeypatch.setattr(subprocess, "Popen", WorkerProcess)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                str(_EVAL_POLICY_PATH),
+                "--eval-config",
+                str(config),
+                "--output-dir",
+                str(output),
+                "--gpus",
+                gpus,
+            ],
+        )
+        with pytest.raises(SystemExit) as exit_info:
+            _EVAL_POLICY.main()
+        return exit_info.value.code
+
+    return output, run
+
+
+@pytest.mark.parametrize(
+    ("gpus", "ready_max_steps"), [("0", 1000), ("0,1", 10)]
+)
+def test_eval_policy_completed_task_while_other_worker_pending_writes_summary(
+    sharded_summary_eval, gpus: str, ready_max_steps: int
+) -> None:
+    import json
+
+    output, run = sharded_summary_eval
+    ready_summary = output / "ready" / "task_eval_summary.json"
+    reported_episodes = []
+
+    def slow_ready():
+        if not ready_summary.exists():
+            return False
+        reported_episodes.append(
+            json.loads(ready_summary.read_text())["episodes"]
+        )
+        return True
+
+    exit_code = run(
+        gpus=gpus, ready_max_steps=ready_max_steps, slow_ready=slow_ready
+    )
+
+    assert (exit_code, reported_episodes) == (0, [2])
+
+
+def test_eval_policy_task_summary_write_fails_preserves_other_task_results(
+    sharded_summary_eval, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import json
+
+    output, run = sharded_summary_eval
+    (output / "ready" / "task_eval_summary.json").mkdir(parents=True)
+
+    exit_code = run(gpus="0", ready_max_steps=1000)
+
+    slow_summary = output / "slow" / "task_eval_summary.json"
+    assert (exit_code, json.loads(slow_summary.read_text())["episodes"]) == (
+        1,
+        2,
+    )
+    assert "ready: failed to write task summary" in capsys.readouterr().err

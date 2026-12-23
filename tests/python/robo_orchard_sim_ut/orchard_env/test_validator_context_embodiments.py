@@ -97,7 +97,12 @@ def test_from_embodiment_franka_panda_returns_two_gripper_ranges():
         ),
         (
             PandaDroidEmbodiment,
-            (("left_inner_finger", "right_inner_finger"),),
+            (
+                (
+                    ("left_inner_finger", "left_inner_knuckle"),
+                    ("right_inner_finger", "right_inner_knuckle"),
+                ),
+            ),
         ),
     ],
 )
@@ -120,7 +125,7 @@ def test_from_embodiment_gripper_bodies_configured_returns_groups(
         (DualArmPiperEmbodiment, 4),
         (DualArmPiperXEmbodiment, 4),
         (FrankaPandaEmbodiment, 2),
-        (PandaDroidEmbodiment, 2),
+        (PandaDroidEmbodiment, 4),
     ],
 )
 def test_embodiment_contact_assets_configured_returns_expected_sensor_count(
@@ -150,3 +155,27 @@ def test_embodiment_collision_spheres_configured_uses_curobo_relative_path(
     ].planner.robot.kinematics.collision_spheres
 
     assert collision_spheres == "spheres/franka_mesh.yml"
+
+
+def test_panda_droid_contact_assets_include_each_finger_and_knuckle() -> None:
+    embodiment = PandaDroidEmbodiment(enable_cameras=False)
+
+    sensors = embodiment.get_assets_cfg()["sensors"]
+
+    assert {
+        name: (sensor.prim_path, sensor.track_contact_points)
+        for name, sensor in sensors.items()
+    } == {
+        f"gripper_contact_0_{index}": (
+            "{ENV_REGEX_NS}/panda_droid/" + body,
+            True,
+        )
+        for index, body in enumerate(
+            (
+                "left_inner_finger",
+                "left_inner_knuckle",
+                "right_inner_finger",
+                "right_inner_knuckle",
+            )
+        )
+    }

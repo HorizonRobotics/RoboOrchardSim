@@ -53,16 +53,28 @@ def build_task_atomic_action_plan(
 ) -> list[BaseExecutorCfg]:
     """Build the default atomic action plan for place-a2b."""
     task = cast(Any, orchard_env.task)
-    pick_obj = (
-        task.pick_object.scene_name
-        if role_registry is None
-        else role_registry.resolve_one("pick").scene_name
-    )
-    place_obj = (
-        task.place_object.scene_name
-        if role_registry is None
-        else role_registry.resolve_one("place").scene_name
-    )
+    if role_registry is None:
+        pick_obj = (
+            task.valid_logic_picks[0]
+            if hasattr(task, "valid_logic_picks")
+            else task.pick_object.scene_name
+        )
+        place_obj = (
+            task.valid_logic_places[0]
+            if hasattr(task, "valid_logic_places")
+            else task.place_object.scene_name
+        )
+    else:
+        pick_obj = (
+            role_registry.resolve("pick")[0]
+            if isinstance(role_registry.resolve("pick"), list)
+            else role_registry.resolve("pick")
+        ).scene_name
+        place_obj = (
+            role_registry.resolve("place")[0]
+            if isinstance(role_registry.resolve("place"), list)
+            else role_registry.resolve("place")
+        ).scene_name
     robot_name = cast(Any, orchard_env.embodiment).name
     if robot_name in _DUALARM_PIPER_ROBOT_NAMES:
         return _build_dualarm_piper_action_plan(

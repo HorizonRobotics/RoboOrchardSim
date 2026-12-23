@@ -53,8 +53,8 @@ import sys
 import tempfile
 import time
 from collections import defaultdict, deque
-from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass, field
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from queue import Queue
 from typing import Any
@@ -65,6 +65,10 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from robo_orchard_sim.orchard_env.camera_mode import (
+    CameraMode,
+    parse_camera_mode,
+)
 from robo_orchard_sim.pipeline.evaluator.base import (
     EpisodeResult,
     EvaluationResult,
@@ -72,8 +76,16 @@ from robo_orchard_sim.pipeline.evaluator.base import (
     ShardSummary,
     SkippedEpisode,
     TaskSummary,
+    InstructionMode,
+    validate_subtask_config,
+    resolve_effective_rounds,
+    resolve_instruction_mode,
 )
+from robo_orchard_sim.benchmark.composite.config import _resolve_path
+from robo_orchard_sim.benchmark.composite.task_index import load_task_index
+from robo_orchard_sim.policy import validate_policy_type
 from robo_orchard_sim.task_components.selector import SelectorName
+from robo_orchard_sim.utils.yaml import load_yaml_mapping
 
 
 _POLICY_CONFIG_DIR = _REPO_ROOT / "robo_orchard_sim" / "policy" / "configs"
@@ -95,20 +107,31 @@ _TASK_FIELDS = {
     "split_type",
     "snapshot",
     "episode_num",
+    "num_rounds",
+    "subtask_max_steps",
+    "instruction_mode",
+    "camera_mode",
     "shards",
     "swap",
     "max_steps",
+    "negative_validation",
     "seed",
     "seeds_file",
     "asset_root",
 }
-_DEFAULTS_FIELDS = _TASK_FIELDS - {"task_type", "yaml", "batch_plan", "shards"}
+_DEFAULTS_FIELDS = _TASK_FIELDS - {
+    "task_type",
+    "yaml",
+    "batch_plan",
+    "instruction_mode",
+}
 _EXECUTION_FIELDS = {"gpus"}
 _TOP_LEVEL_FIELDS = {
     "policy",
     "execution",
     "defaults",
     "tasks",
+    "task_indexes",
     "evaluation_id",
     "team_id",
 }
@@ -200,6 +223,9 @@ class TaskCfg:
     asset_root: str
     seed: int = 0
     episode_num: int = 20
+    num_rounds: int = 1
+    instruction_mode: InstructionMode | None = None
+    subtask_max_steps: list[int | None] | None = None
     shards: int | None = None
     swap: SwapCfg = field(default_factory=lambda: SwapCfg())
     max_steps: int = 1000
@@ -212,23 +238,52 @@ class TaskCfg:
     batch_plan: str | None = None
     seeds_file: str | None = None
     scene_seeds: tuple[int, ...] | None = None
+    camera_mode: CameraMode = "native"
+    negative_validation: bool = False
+
+    def __post_init__(self) -> None:
+        validate_subtask_config(
+            num_rounds=self.num_rounds,
+            subtask_max_steps=self.subtask_max_steps,
+            swap_enabled=self.swap.enabled,
+            allow_single_subtask_budget=self.task_type == "composite",
+        )
+
+
+@dataclass(frozen=True)
+class SceneTaskCfg:
+    """A named group of independently resolved scene evaluation configs."""
+
+    name: str
+    configs: tuple[TaskCfg, ...]
+
+    @property
+    def task_type(self) -> str | None:
+        """Return the common registered type, if the group has one."""
+        types = {config.task_type for config in self.configs}
+        return next(iter(types)) if len(types) == 1 else None
 
 
 @dataclass(frozen=True)
 class EvalConfig:
     policy: PolicyCfg
     execution: ExecutionCfg
-    tasks: list[TaskCfg]
+    tasks: list[TaskCfg | SceneTaskCfg]
     source_path: str = ""
     evaluation_id: str = ""
     team_id: str = ""
 
-    def task(self, name: str) -> TaskCfg:
+    def task(self, name: str) -> TaskCfg | SceneTaskCfg:
         for t in self.tasks:
             if t.name == name:
                 return t
         known = ", ".join(t.name for t in self.tasks)
         raise KeyError(f"unknown task {name!r}; known: {known}")
+
+    def configurations(self, name: str) -> tuple[TaskCfg, ...]:
+        """Return a scene group or the existing direct task configuration."""
+        task = self.task(name)
+        return task.configs if isinstance(task, SceneTaskCfg) else (task,)
 
 
 def _expand_env(obj: Any, *, src: Path) -> Any:
@@ -270,13 +325,11 @@ def load_eval_config(
     path: str | Path, *, seed_override: int | str | Path | None = None
 ) -> EvalConfig:
     """Parse YAML with seed precedence: CLI override > task > defaults."""
-    src = Path(path).resolve()
-    raw = yaml.safe_load(src.read_text(encoding="utf-8")) or {}
-    if not isinstance(raw, dict):
-        raise ValueError(f"eval config must be a mapping: {src}")
+    src = Path(path).expanduser().resolve()
+    raw = load_yaml_mapping(src)
+    tasks_raw = _require(raw, "tasks", src, dict) if "tasks" in raw else {}
     if seed_override is not None:
         seed_override = parse_seed(seed_override)
-        tasks_raw = _require(raw, "tasks", src, dict)
         for name, spec in tasks_raw.items():
             if isinstance(spec, dict) and spec.get("batch_plan"):
                 raise ValueError(
@@ -285,9 +338,9 @@ def load_eval_config(
         override = (
             {"seed": seed_override, "seeds_file": None}
             if isinstance(seed_override, int)
-            else {"seeds_file": str(seed_override)}
+            else {"seed": 0, "seeds_file": str(seed_override)}
         )
-        # Remove superseded paths before environment expansion or file IO.
+        raw.setdefault("defaults", {})
         for spec in [raw.get("defaults"), *tasks_raw.values()]:
             if isinstance(spec, dict):
                 spec.update(override)
@@ -305,13 +358,130 @@ def load_eval_config(
     execution = _parse_execution(raw.get("execution") or {}, src)
     defaults = _parse_defaults(raw.get("defaults") or {}, src)
 
-    tasks_raw = _require(raw, "tasks", src, dict)
-    if not tasks_raw:
+    tasks: list[TaskCfg | SceneTaskCfg] = []
+    seen = set()
+    for field_name, value in raw.items():
+        candidates: list[TaskCfg | SceneTaskCfg]
+        if field_name == "tasks":
+            candidates = [
+                _parse_task(
+                    name=name, raw=spec or {}, defaults=defaults, src=src
+                )
+                for name, spec in value.items()
+            ]
+        elif field_name == "task_indexes":
+            if not isinstance(value, list) or not value:
+                raise ValueError("task_indexes must be a nonempty YAML list")
+            candidates = []
+            for reference_index, reference in enumerate(value):
+                if not isinstance(reference, dict):
+                    raise ValueError(
+                        f"{src}: task_indexes[{reference_index}] "
+                        "must be a mapping with task_name and yaml"
+                    )
+                unknown = set(reference) - {
+                    "task_name",
+                    "yaml",
+                    "instruction_mode",
+                    "camera_mode",
+                }
+                if unknown:
+                    raise ValueError(
+                        f"{src}: task_indexes[{reference_index}] "
+                        f"unknown fields {sorted(unknown)}"
+                    )
+                task_name = reference.get("task_name")
+                if not isinstance(task_name, str) or not re.fullmatch(
+                    r"[A-Za-z0-9_-]+", task_name
+                ):
+                    raise ValueError(
+                        f"{src}: task_indexes[{reference_index}].task_name "
+                        "must match [A-Za-z0-9_-]+"
+                    )
+                index_paths = reference.get("yaml")
+                if not isinstance(index_paths, list):
+                    index_paths = [index_paths]
+                if not index_paths or any(
+                    not isinstance(index_value, str)
+                    or not index_value
+                    or any(character in index_value for character in "*?[")
+                    for index_value in index_paths
+                ):
+                    raise ValueError(
+                        "task_indexes requires explicit YAML paths"
+                    )
+                indexes = [
+                    load_task_index(_resolve_path(index_value, src.parent))
+                    for index_value in index_paths
+                ]
+                types = {index.task_type for index in indexes}
+                if "composite" in types and len(types) > 1:
+                    raise ValueError(
+                        f"{src}: task {task_name!r}: "
+                        "cannot mix composite and ordinary task indexes"
+                    )
+                instruction_mode = _parse_instruction_mode(
+                    reference,
+                    task_type=indexes[0].task_type,
+                    location=f"task_indexes[{reference_index}]",
+                    src=src,
+                )
+                index_defaults = defaults
+                if "camera_mode" in reference:
+                    index_defaults = {
+                        **defaults,
+                        "camera_mode": parse_camera_mode(
+                            reference["camera_mode"],
+                            field=(
+                                f"{src}: task_indexes[{reference_index}]"
+                                ".camera_mode"
+                            ),
+                        ),
+                    }
+                configs: list[TaskCfg] = []
+                config_paths: set[Path] = set()
+                for index in indexes:
+                    for entry in index.configs:
+                        config_path = _resolve_path(
+                            entry["yaml"], index.path.parent
+                        )
+                        if config_path in config_paths:
+                            raise ValueError(
+                                f"{src}: task {task_name!r}: "
+                                f"duplicate config path {config_path}"
+                            )
+                        config_paths.add(config_path)
+                        configs.append(
+                            _parse_task(
+                                name=task_name,
+                                raw={
+                                    **entry,
+                                    "task_type": index.task_type,
+                                    **(
+                                        {"instruction_mode": instruction_mode}
+                                        if instruction_mode is not None
+                                        else {}
+                                    ),
+                                    "yaml": str(config_path),
+                                },
+                                defaults=index_defaults,
+                                src=src,
+                            ),
+                        )
+                if len(configs) > 1 and configs[0].scene_seeds is not None:
+                    raise ValueError(
+                        "explicit scene seeds require a single config"
+                    )
+                candidates.append(SceneTaskCfg(task_name, tuple(configs)))
+        else:
+            continue
+        for task in candidates:
+            if task.name in seen:
+                raise ValueError(f"duplicate task_name: {task.name!r}")
+            seen.add(task.name)
+            tasks.append(task)
+    if not tasks:
         raise ValueError(f"eval config has no tasks: {src}")
-    tasks = [
-        _parse_task(name=name, raw=spec or {}, defaults=defaults, src=src)
-        for name, spec in tasks_raw.items()
-    ]
 
     identifiers = {
         key: _require(raw, key, src, str) if key in raw else ""
@@ -339,6 +509,10 @@ def _require(d: dict, key: str, src: Path, ty: type) -> Any:
 
 def _parse_policy(raw: dict, src: Path) -> PolicyCfg:
     model_type = _require(raw, "model_type", src, str)
+    try:
+        validate_policy_type(model_type)
+    except ValueError as exc:
+        raise ValueError(f"{src}: {exc}") from exc
     model_yaml = raw.get("model_yaml")
     if model_yaml is not None and not isinstance(model_yaml, str):
         raise ValueError(f"policy.model_yaml must be str: {src}")
@@ -369,6 +543,15 @@ def _parse_execution(raw: dict, src: Path) -> ExecutionCfg:
     return ExecutionCfg(gpus=gpus)
 
 
+def _parse_negative_validation(settings: dict, location: str) -> bool:
+    value = settings.get("negative_validation", False)
+    if not isinstance(value, bool):
+        raise ValueError(
+            f"{location}: negative_validation must be a boolean, got {value!r}"
+        )
+    return value
+
+
 def _parse_defaults(raw: dict, src: Path) -> dict:
     unknown = set(raw) - _DEFAULTS_FIELDS
     if unknown:
@@ -376,7 +559,25 @@ def _parse_defaults(raw: dict, src: Path) -> dict:
             f"unknown defaults fields {sorted(unknown)} in {src}; "
             f"allowed: {sorted(_DEFAULTS_FIELDS)}"
         )
+    parse_camera_mode(
+        raw.get("camera_mode", "native"), field=f"{src}: defaults.camera_mode"
+    )
+    _parse_negative_validation(raw, f"{src}: defaults")
     return dict(raw)
+
+
+def _parse_instruction_mode(
+    raw: dict, *, task_type: str, location: str, src: Path
+) -> InstructionMode | None:
+    if "instruction_mode" in raw and raw["instruction_mode"] is None:
+        raise ValueError(f"{src}: {location}.instruction_mode cannot be null")
+    try:
+        return resolve_instruction_mode(
+            task_name=task_type,
+            instruction_mode=raw.get("instruction_mode"),
+        )
+    except ValueError as error:
+        raise ValueError(f"{src}: {location}: {error}") from error
 
 
 def _parse_task(*, name: str, raw: dict, defaults: dict, src: Path) -> TaskCfg:
@@ -398,6 +599,12 @@ def _parse_task(*, name: str, raw: dict, defaults: dict, src: Path) -> TaskCfg:
             f"task registered in robo_orchard_sim/benchmark "
             f"({src})"
         )
+    instruction_mode = _parse_instruction_mode(
+        raw,
+        task_type=str(raw["task_type"]),
+        location=f"task {name!r}",
+        src=src,
+    )
     if merged.get("yaml") and merged.get("batch_plan"):
         raise ValueError(
             f"task {name!r}: `yaml` and `batch_plan` are mutually exclusive "
@@ -468,19 +675,38 @@ def _parse_task(*, name: str, raw: dict, defaults: dict, src: Path) -> TaskCfg:
             )
         scene_seeds = tuple(seeds[:required])
 
+    task_yaml = _opt_str(merged.get("yaml"))
+    if raw["task_type"] == "composite" and task_yaml is not None:
+        task_yaml = str((src.parent / os.path.expandvars(task_yaml)).resolve())
+    effective_rounds = resolve_effective_rounds(
+        task_name=str(raw["task_type"]),
+        task_config_path=task_yaml,
+        supplied="num_rounds" in merged,
+        num_rounds=merged.get("num_rounds"),
+    )
     return TaskCfg(
         name=name,
         task_type=str(raw["task_type"]),
         asset_root=str(merged["asset_root"]),
         seed=int(merged.get("seed", 0)),
         episode_num=episode_num,
+        num_rounds=effective_rounds,
+        instruction_mode=instruction_mode,
+        subtask_max_steps=merged.get("subtask_max_steps"),
         shards=shards,
         swap=swap,
         max_steps=int(merged.get("max_steps", 1000)),
+        camera_mode=parse_camera_mode(
+            merged.get("camera_mode", "native"),
+            field=f"{src}: task {name!r}.camera_mode",
+        ),
+        negative_validation=_parse_negative_validation(
+            merged, f"{src}: task {name!r}"
+        ),
         splits=_opt_str(merged.get("splits")),
         split_type=_opt_str(merged.get("split_type")),
         snapshot=_opt_str(merged.get("snapshot")),
-        yaml=_opt_str(merged.get("yaml")),
+        yaml=task_yaml,
         batch_plan=_opt_str(merged.get("batch_plan")),
         seeds_file=seeds_file,
         scene_seeds=scene_seeds,
@@ -655,8 +881,21 @@ def _rewrite_split(yaml_path: str, split_type: str, dest: Path) -> str:
     return str(dest)
 
 
-def _build_plan(task: TaskCfg):
+def _build_plan(task: TaskCfg | SceneTaskCfg):
     """Return a BatchPlan, whether from JSON or synthesized from a yaml."""
+    if isinstance(task, SceneTaskCfg):
+        plans = [_build_plan(config) for config in task.configs]
+        first = plans[0]
+        return replace(
+            first,
+            groups=[
+                replace(
+                    first.groups[0],
+                    configs=[plan.groups[0].configs[0] for plan in plans],
+                )
+            ],
+        )
+
     from robo_orchard_sim.pipeline.data_synthesis.batch_synthesis import (
         BatchGroup,
         BatchPlan,
@@ -712,6 +951,105 @@ def _build_plan(task: TaskCfg):
             )
         ],
     )
+
+
+def prepare_evaluation_shards(
+    eval_cfg: EvalConfig, *, gpu_count: int
+) -> dict[str, list[Any]]:
+    """Compile scene groups through existing plans and shard allocation."""
+    from robo_orchard_sim.pipeline.evaluator.distributed import (
+        build_evaluation_shards,
+    )
+    from robo_orchard_sim.pipeline.evaluator.distributed.scheduling import (
+        EvaluationWorkload,
+        allocate_task_shards,
+    )
+
+    prepared = []
+    for task in eval_cfg.tasks:
+        configs = eval_cfg.configurations(task.name)
+        if isinstance(task, SceneTaskCfg) and task.task_type != "composite":
+            for index, config in enumerate(configs):
+                plan = _build_plan(config)
+                group = replace(plan.groups[0], group_id=f"group_{index:04d}")
+                prepared.append(
+                    (task, replace(plan, groups=[group]), (config,), index)
+                )
+        else:
+            prepared.append((task, _build_plan(task), configs, 0))
+    workloads = [
+        EvaluationWorkload(
+            episodes_per_config=plan.episodes_per_config,
+            max_steps=max(config.max_steps for config in configs),
+            config_count=sum(len(group.configs) for group in plan.groups),
+            episodes_per_scene=(
+                configs[0].swap.swap_per_scene
+                if configs[0].swap.enabled
+                else 1
+            ),
+            shards=configs[0].shards,
+        )
+        for _, plan, configs, _ in prepared
+    ]
+    counts = allocate_task_shards(workloads, gpu_count)
+    result = {}
+    for prepared_plan, count in zip(prepared, counts, strict=True):
+        task, plan, configs, config_offset = prepared_plan
+        common = configs[0]
+        shards = build_evaluation_shards(
+            plan=plan,
+            task_name=task.name,
+            shards_per_config=count,
+            episodes_per_scene=(
+                common.swap.swap_per_scene if common.swap.enabled else 1
+            ),
+            scene_seeds=common.scene_seeds,
+            config_seed_scope=(
+                (config_offset, len(task.configs))
+                if isinstance(task, SceneTaskCfg)
+                and common.scene_seeds is None
+                else None
+            ),
+        )
+        resolved = []
+        for shard in shards:
+            config = _shard_task_config(task, shard)
+            resolved.append(
+                replace(
+                    shard,
+                    camera_mode=config.camera_mode,
+                    negative_validation=config.negative_validation,
+                )
+            )
+        result.setdefault(task.name, []).extend(resolved)
+    return result
+
+
+def _shard_task_config(task: TaskCfg | SceneTaskCfg, shard) -> TaskCfg:
+    if isinstance(task, SceneTaskCfg):
+        if task.task_type == "composite":
+            index = shard.config_index
+            valid_group = shard.group_id == "group_0000"
+        else:
+            group_index = re.fullmatch(r"group_([0-9]{4,})", shard.group_id)
+            index = int(group_index[1]) if group_index else -1
+            valid_group = (
+                shard.config_index == 0
+                and shard.group_id == f"group_{index:04d}"
+            )
+        if not valid_group or not 0 <= index < len(task.configs):
+            raise ValueError("shard config identity differs from scene index")
+        selected = task.configs[index]
+    else:
+        selected = task
+    if selected.task_type != shard.task_type:
+        raise ValueError("shard task_type differs from evaluation config")
+    return selected
+
+
+def worker_task_settings(eval_cfg: EvalConfig, shard) -> dict[str, Any]:
+    """Return only the matching resolved config to the existing worker."""
+    return asdict(_shard_task_config(eval_cfg.task(shard.task_name), shard))
 
 
 # --------------------------------------------------------------------------- #
@@ -986,6 +1324,7 @@ def _read_shard_summary(
     worker_error: str | None,
 ) -> ShardSummary:
     from robo_orchard_sim.pipeline.evaluator.distributed import (
+        EvaluationShard,
         validate_shard_result,
     )
 
@@ -997,7 +1336,7 @@ def _read_shard_summary(
         summary = json.loads((path / "shard_summary.json").read_text())
         if not isinstance(summary, dict):
             raise ValueError("shard summary must be a JSON object")
-        if summary.get("shard") != shard.to_payload():
+        if EvaluationShard(**summary["shard"]) != shard:
             raise ValueError("manifest metadata mismatch")
         configs = summary.get("configs") or []
         if len(configs) != 1:
@@ -1039,7 +1378,7 @@ def _read_shard_summary(
 def _merge_task_shard_summaries(
     *,
     output_dir: Path,
-    task: TaskCfg,
+    task: TaskCfg | SceneTaskCfg,
     shards: list[Any],
     shard_errors: dict[str, str] | None = None,
 ) -> TaskSummary:
@@ -1289,47 +1628,17 @@ def _dispatch_work_items(
     from robo_orchard_sim.pipeline.evaluator.distributed import (
         EvaluationExecutionConfig,
         EvaluationManifest,
-        build_evaluation_shards,
         write_evaluation_manifest,
     )
 
-    from robo_orchard_sim.pipeline.evaluator.distributed.scheduling import (
-        EvaluationWorkload,
-        allocate_task_shards,
-    )
-
     execution = EvaluationExecutionConfig(gpus=tuple(gpus))
-    plans = [_build_plan(task) for task in eval_cfg.tasks]
-    shard_counts = allocate_task_shards(
-        [
-            EvaluationWorkload(
-                episodes_per_config=plan.episodes_per_config,
-                max_steps=task.max_steps,
-                config_count=sum(len(group.configs) for group in plan.groups),
-                episodes_per_scene=(
-                    task.swap.swap_per_scene if task.swap.enabled else 1
-                ),
-                shards=task.shards,
-            )
-            for task, plan in zip(eval_cfg.tasks, plans, strict=True)
-        ],
-        len(gpus),
+    shards_by_task = prepare_evaluation_shards(
+        eval_cfg, gpu_count=len(execution.gpus)
     )
-    task_manifests = {}
     jobs = []
     job_costs = {}
-    for task, plan, shards_per_config in zip(
-        eval_cfg.tasks, plans, shard_counts, strict=True
-    ):
-        shards = build_evaluation_shards(
-            plan=plan,
-            task_name=task.name,
-            shards_per_config=shards_per_config,
-            episodes_per_scene=(
-                task.swap.swap_per_scene if task.swap.enabled else 1
-            ),
-            scene_seeds=task.scene_seeds,
-        )
+    for task in eval_cfg.tasks:
+        shards = shards_by_task[task.name]
         manifest = EvaluationManifest(
             run_id=output_dir.name,
             policy_id=eval_cfg.policy.model_type,
@@ -1339,15 +1648,15 @@ def _dispatch_work_items(
             manifest,
             _task_dir(output_dir, task.name) / "evaluation_manifest.json",
         )
-        task_manifests[task.name] = (manifest, manifest_path)
         jobs.extend(
             (task.name, shard.shard_id, manifest_path)
             for shard in manifest.shards
         )
 
         for shard in manifest.shards:
+            settings = worker_task_settings(eval_cfg, shard)
             job_costs[(task.name, shard.shard_id)] = (
-                shard.episode_count * task.max_steps
+                shard.episode_count * settings["max_steps"]
             )
 
     # Longest estimated processing time first; ties preserve input order.
@@ -1356,7 +1665,12 @@ def _dispatch_work_items(
     for gpu in execution.gpu_slots():
         gpu_q.put(gpu)
 
-    worker_results = {}
+    pending_shards = {
+        task_name: len(shards) for task_name, shards in shards_by_task.items()
+    }
+    shard_errors: dict[str, dict[str, str]] = defaultdict(dict)
+    summary_write_errors: dict[str, str] = {}
+    per_task: dict[str, TaskSummary] = {}
     max_workers = execution.concurrency(len(jobs))
     print(
         f"[plan] work_items={len(jobs)} "
@@ -1383,30 +1697,38 @@ def _dispatch_work_items(
             )
             for task_name, shard_id, manifest_path in jobs
         ]
-        for future in futures:
+        for future in as_completed(futures):
             task_name, shard_id, return_code, error = future.result()
-            worker_results[(task_name, shard_id)] = (return_code, error)
+            if return_code != 0:
+                shard_errors[task_name][shard_id] = (
+                    error or f"returncode={return_code}"
+                )
+            pending_shards[task_name] -= 1
+            if pending_shards[task_name] != 0:
+                continue
+            try:
+                per_task[task_name] = _merge_task_shard_summaries(
+                    output_dir=output_dir,
+                    task=eval_cfg.task(task_name),
+                    shards=shards_by_task[task_name],
+                    shard_errors=shard_errors.get(task_name),
+                )
+            except OSError as exc:
+                summary_write_errors[task_name] = str(exc)
     finally:
         cancelled.set()
         pool.shutdown(wait=True, cancel_futures=True)
 
-    per_task = {}
-    for task in eval_cfg.tasks:
-        manifest, _ = task_manifests[task.name]
-        shard_errors = {
-            shard.shard_id: error or f"returncode={return_code}"
-            for shard in manifest.shards
-            for return_code, error in [
-                worker_results[(task.name, shard.shard_id)]
-            ]
-            if return_code != 0
-        }
-        per_task[task.name] = _merge_task_shard_summaries(
-            output_dir=output_dir,
-            task=task,
-            shards=list(manifest.shards),
-            shard_errors=shard_errors,
-        )
+    if summary_write_errors:
+        for task_name, error in summary_write_errors.items():
+            print(
+                f"[error] {task_name}: failed to write task summary: {error}",
+                file=sys.stderr,
+                flush=True,
+            )
+        return 1
+
+    per_task = {task.name: per_task[task.name] for task in eval_cfg.tasks}
     for task_summary in per_task.values():
         for shard_summary in task_summary.shards:
             if shard_summary.status != "ok":
@@ -1480,7 +1802,7 @@ def main() -> None:
             run_shard(
                 manifest=manifest,
                 shard=shard,
-                task_settings=asdict(eval_cfg.task(shard.task_name)),
+                task_settings=worker_task_settings(eval_cfg, shard),
                 policy_config=policy_config,
                 output_dir=output_dir,
                 enable_recording=args.enable_recording,

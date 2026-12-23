@@ -27,6 +27,9 @@ instruction:
 
 task:
   params:
+    camera_reset:
+      enable: false
+      preset: default_camera_pose
     # Turn the +X door face toward the arm at the origin.
     # The asset bottom is at local z=0.0002149, so this root height puts
     # it on the workbench top at z=0.25. Its body is about 0.453 m wide;

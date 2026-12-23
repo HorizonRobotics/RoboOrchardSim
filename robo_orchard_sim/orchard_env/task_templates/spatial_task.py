@@ -41,13 +41,22 @@ from robo_orchard_sim.ext.envs.managers.events.texture_reset import (
 from robo_orchard_sim.orchard_env.assets.task_assets import TaskAssets
 from robo_orchard_sim.orchard_env.task_spec import RoleSpec
 from robo_orchard_sim.orchard_env.task_templates.task_base import TaskBase
+from robo_orchard_sim.orchard_env.task_templates.task_events import (
+    build_camera_reset_terms,
+)
 from robo_orchard_sim.orchard_env.task_templates.task_params import (
+    TaskCameraResetConfig,
     TaskLightResetConfig,
     TaskTextureResetConfig,
 )
 from robo_orchard_sim.task_components.instructions.base import (
     InstructionActor,
     InstructionWrapper,
+)
+from robo_orchard_sim.task_components.logic_mode import (
+    LogicStageSelector,
+    SpatialDirectionsLogicEpisode,
+    resolve_spatial_directions_episode,
 )
 from robo_orchard_sim.task_components.role_registry import TargetRef
 from robo_orchard_sim.task_components.validators.base import Validator
@@ -60,11 +69,18 @@ from robo_orchard_sim.task_components.validators.checkers import (
 from robo_orchard_sim.task_components.validators.context import (
     ValidatorContext,
 )
+from robo_orchard_sim.task_components.validators.counterfactual import (
+    CounterfactualStageSpec,
+    CounterfactualStageTracker,
+)
 from robo_orchard_sim.task_components.validators.metrics import (
     AllMetricSelector,
     BoundRoleMetricSelector,
     DwellMetricSelector,
     MetricStore,
+)
+from robo_orchard_sim.task_components.validators.pnp_rubric import (
+    RigidPnPRubric,
 )
 from robo_orchard_sim.task_components.validators.role_scope import RoleScope
 
@@ -152,12 +168,14 @@ class SpatialPoseResetConfig(Config):
 
 
 class SpatialTaskParams(Config):
-    """Task-level parameters for spatial pick."""
+    """Task-level parameters for spatial-relation pick."""
 
     pose_reset: SpatialPoseResetConfig
     light_reset: TaskLightResetConfig | None = None
     texture_reset: TaskTextureResetConfig | None = None
+    camera_reset: TaskCameraResetConfig | None = None
     reach_dwell_steps: int = 15
+    logic_mode: Literal["or", "not"] | None = None
 
 
 class SpatialTask(TaskBase):
@@ -204,6 +222,24 @@ class SpatialTask(TaskBase):
             for key, candidate in params.pose_reset.candidates.items()
             if candidate.relation is not None
         }
+        self._logic_episode: SpatialDirectionsLogicEpisode | None = None
+        if self.params.logic_mode is not None:
+            relations = set(self._relation_by_scene_name.values())
+            if not relations or not relations.issubset(_DIRECTIONAL_AXES):
+                raise ValueError(
+                    "SpatialTask logic_mode only supports directional "
+                    f"relations ({sorted(_DIRECTIONAL_AXES)}), "
+                    f"got {sorted(relations)}."
+                )
+            if (
+                self.instruction is not None
+                and self.instruction.template == "spatial_pick_default"
+            ):
+                self.instruction = InstructionWrapper(
+                    f"spatial_pick_{self.params.logic_mode}",
+                    template_mode=self.instruction.template_mode,
+                    actor_description_mode=self.instruction.actor_description_mode,
+                )
 
     @classmethod
     def candidate_keys(cls, assets: TaskAssets) -> list[str]:
@@ -465,7 +501,43 @@ class SpatialTask(TaskBase):
                 variant_sort=texture_reset_cfg.variant_sort,
                 variant_index_range=texture_reset_cfg.variant_index_range,
             )
+        terms.update(build_camera_reset_terms(self.params.camera_reset))
         return EventManagerCfg(terms=terms)
+
+    def rigid_pick_rubric(self) -> RigidPnPRubric | None:
+        """Opt SpatialTask in to lift monitoring when logic_mode is set."""
+        if self.params.logic_mode is not None:
+            return RigidPnPRubric(self.params.reach_dwell_steps)
+        return None
+
+    def resolve_logic_episode(
+        self, *, seed: int
+    ) -> SpatialDirectionsLogicEpisode:
+        if self.params.logic_mode is None:
+            raise RuntimeError(
+                "logic_mode is not enabled on this SpatialTask."
+            )
+        category_by_scene_name = {
+            spec.scene_name: spec.category
+            for key in self.candidate_keys(self.assets)
+            for spec in self.assets.by_role(key)
+            if getattr(spec, "category", None)
+        }
+        self._logic_episode = resolve_spatial_directions_episode(
+            logic_mode=self.params.logic_mode,
+            relation_by_scene_name=self._relation_by_scene_name,
+            seed=seed,
+            category_by_scene_name=category_by_scene_name,
+        )
+        return self._logic_episode
+
+    @property
+    def valid_logic_targets(self) -> tuple[str, ...]:
+        if self._logic_episode is None:
+            return tuple(
+                ref.scene_name for ref in self.get_role_candidates(PICK_ROLE)
+            )
+        return self._logic_episode.valid_targets
 
     def build_validator(
         self,
@@ -478,6 +550,44 @@ class SpatialTask(TaskBase):
                 "with robot data."
             )
         metric_store = MetricStore(RoleScope.from_task(self))
+        if self.params.logic_mode is not None:
+            rubric = RigidPnPRubric(self.params.reach_dwell_steps)
+            tracker = CounterfactualStageTracker(
+                metric_store=metric_store,
+                role_id=PICK_ROLE,
+                stages=(
+                    CounterfactualStageSpec(
+                        "reach",
+                        ("reached",),
+                        self.params.reach_dwell_steps,
+                    ),
+                    CounterfactualStageSpec("contact", ("contacted",)),
+                    CounterfactualStageSpec("grasp", ("grasped",)),
+                    CounterfactualStageSpec("lift", ("lifted", "grasped")),
+                ),
+            )
+
+            return Validator(
+                context=context,
+                checker_suite=rubric.measurements.pick_suite(),
+                metric_store=metric_store,
+                criteria=[
+                    LogicStageSelector(
+                        tracker=tracker,
+                        context=context,
+                        role_id=PICK_ROLE,
+                        stage=stage,
+                    )
+                    for stage in ("reach", "contact", "grasp", "lift")
+                ],
+                criteria_name=[
+                    "reach_pick",
+                    "contact_pick",
+                    "grasp_pick",
+                    "lift_pick",
+                ],
+            )
+
         checker_suite = SceneCheckerSuite(
             (
                 ReachChecker(threshold=0.2),
@@ -555,6 +665,45 @@ class SpatialTask(TaskBase):
             )
         if self.instruction is None:
             return {}
+
+        if self.params.logic_mode is not None:
+            episode = self.resolve_logic_episode(seed=actor_description_seed)
+            context.role_registry.bind_many(
+                0,
+                PICK_ROLE,
+                [TargetRef(name) for name in episode.valid_targets],
+            )
+            mode = self.instruction.actor_description_mode
+            sample_name = episode.valid_targets[0]
+            pick_actor = InstructionActor.from_rigid_object(
+                env.scene[sample_name],
+                actor_description_mode=mode,
+                actor_description_seed=actor_description_seed,
+            )
+            ref_actor = InstructionActor.from_rigid_object(
+                env.scene[self.ref_object.scene_name],
+                actor_description_mode=mode,
+                actor_description_seed=actor_description_seed,
+            )
+            if episode.logic_mode == "or":
+                r1, r2 = episode.instruction_relations
+                return {
+                    "actor1": pick_actor,
+                    "obj": pick_actor,
+                    "actor2": ref_actor,
+                    "ref_obj": ref_actor,
+                    "spatial_relation_1": relation_phrase(r1),
+                    "spatial_relation_2": relation_phrase(r2),
+                }
+            return {
+                "actor1": pick_actor,
+                "obj": pick_actor,
+                "actor2": ref_actor,
+                "ref_obj": ref_actor,
+                "spatial_relation": relation_phrase(
+                    episode.instruction_relations[0]
+                ),
+            }
 
         target = context.role_registry.resolve_one(PICK_ROLE)
         try:
