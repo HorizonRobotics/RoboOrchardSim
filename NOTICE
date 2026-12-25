@@ -12,7 +12,7 @@ Upstream directory: robolab/scene_gen/llm_scene_gen/
 This distribution includes the following files from that directory under
 robo_orchard_sim/scene_generation/core/:
 
-  predicates.py
+  predicates.py (documentation and tooling directives modified by Horizon Robotics)
   spatial_solver.py (modified by Horizon Robotics)
   physical_solver.py (modified by Horizon Robotics)
   feedback_system.py (modified by Horizon Robotics)

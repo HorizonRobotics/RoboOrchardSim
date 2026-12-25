@@ -26,7 +26,7 @@ scene-generation Skill: description -> selected UUIDs + objects/predicates
   `pipeline/scene_generation/` implementation is retained.
 - CLI: `examples/manipulation-app/scripts/generate_scene.py` (`run`, `query`, `generate`,
   `settle`). Registry query and input/file checks do not start Isaac.
-- Source/version/license and necessary runtime deviations: `UPSTREAM.md`.
+- Solver source, revision and license: [NOTICE](../../NOTICE).
 - User workflow: `.agents/skills/scene-generation/SKILL.md`.
 
 ## Contracts and boundaries
